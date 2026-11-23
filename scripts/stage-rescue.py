@@ -5,8 +5,11 @@ ROOT=pathlib.Path(__file__).resolve().parents[1]
 p=argparse.ArgumentParser(description=__doc__);p.add_argument('target',choices=['rk3562','cv1826-s']);p.add_argument('stage',type=pathlib.Path);a=p.parse_args()
 stage=a.stage.resolve()
 test_run=os.environ.get('PENCHAT_RESCUE_TEST_RUN')
+extended=os.environ.get('PENCHAT_RESCUE_EXTENDED_DIAGNOSTICS')=='1'
 if test_run and str(uuid.UUID(test_run))!=test_run:
     raise ValueError('PENCHAT_RESCUE_TEST_RUN must be a canonical UUID')
+if extended and (not test_run or os.environ.get('PENCHAT_PUBLIC_DEV_BUILD')=='1'):
+    raise ValueError('Extended startup diagnostics require a private, tagged test build')
 def stripped(source,target):
     strip=subprocess.check_output(['bash','-c','source scripts/native-target.sh "$1"; printf "%s" "$PENCHAT_BUILD_STRIP"','stage',target],cwd=ROOT,text=True)
     shutil.copy2(source,stage/'rescue-stripping.tmp')
@@ -27,5 +30,7 @@ shutil.rmtree(stage/'assets/runtime',ignore_errors=True);(stage/'assets/runtime'
 payload={'format':1,'platform':a.target,'abi_bits':64 if a.target=='rk3562' else 32,'runtime':relative,'runtime_sha256':digest}
 if test_run:
     payload['test_run']=test_run
+if extended:
+    payload['extended_startup_diagnostics']=True
 (stage/'assets/rescue/payload.json').write_text(json.dumps(payload,indent=2)+'\n')
 print('Rescue ABI pair and lazy runtime staged:',a.target)

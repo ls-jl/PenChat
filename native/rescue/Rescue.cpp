@@ -12,9 +12,11 @@
 #include <fcntl.h>
 #include <link.h>
 #include <set>
+#include <sstream>
 #include <sqlite3.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 namespace penchat { namespace rescue {
 namespace {
@@ -80,6 +82,64 @@ Json startupDetails(const Json &failure) {
       details[field.first] = value;
   }
   return details;
+}
+std::string runtimeLoadStep(const Json &failure) {
+  static const std::set<std::string> steps{"package_metadata", "runtime_integrity",
+    "runtime_elf", "runtime_dependencies", "runtime_factory"};
+  const auto value = failure.value("runtime_load_step", Json());
+  return value.is_string() && steps.count(value.get<std::string>()) ? value.get<std::string>() : std::string();
+}
+Json extendedStartup(const std::string &data, const Json &failure, bool beforeChild) {
+  Json info = {{"format",1},{"native_startup",Json::array()}};
+  struct utsname system{};
+  if (uname(&system)==0) {
+    for (const auto &value : {std::make_pair("kernel_release",std::string(system.release)),
+                              std::make_pair("machine",std::string(system.machine))})
+      if (value.second.size()<=64 && value.second.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+-")==std::string::npos)
+        info[value.first]=value.second;
+  }
+  const auto step = runtimeLoadStep(failure);
+  if (!step.empty()) info["runtime_load_step"] = step;
+  const auto config = readJson("/etc/miniapp/resources/cfg.json");
+  const auto screen = config.is_object() ? config.value("screen",Json()) : Json();
+  if (screen.is_object()) {
+    for (const auto *key : {"width","height","direction","xoffset","yoffset",
+                            "tp_direction","tp_xoffset","tp_yoffset","fps_max","dbuffer"}) {
+      const auto value = screen.value(key,Json());
+      if (value.is_number_integer() || value.is_boolean()) info["falcon_screen"][key] = value;
+    }
+  }
+  if (beforeChild) return info;
+
+  static const std::set<std::string> phases{"display","data","interface","frame","presented"};
+  std::string trace;
+  try { trace=fileText(join(data,"lvgl-runtime.log"),32768); } catch (...) { return info; }
+  std::istringstream input(trace);
+  std::string line;
+  while (std::getline(input,line)) {
+    char stage[24]{};long long ms=0;
+    if (sscanf(line.c_str(),"NATIVE_STARTUP stage=%23[a-z_] elapsed_ms=%lld",stage,&ms)==2 &&
+        phases.count(stage) && ms>=0 && ms<=3600000 && info["native_startup"].size()<16) {
+      info["native_startup"].push_back({{"stage",stage},{"elapsed_ms",ms}});
+    } else if (line.compare(0,14,"DISPLAY_PROBE ")==0) {
+      const auto probe=Json::parse(line.substr(14),nullptr,false);
+      if (!probe.is_object()) continue;
+      Json clean=Json::object();
+      for (const auto *key : {"primary","crtc","framebuffer","format","plane","native_format","query_rc","query_errno","attempts","atomic"}) {
+        const auto value=probe.value(key,Json());
+        if(value.is_number_integer()||value.is_boolean())clean[key]=value;
+      }
+      for (const auto *key : {"mode","stage","completion"}) {
+        const auto value=probe.value(key,Json());
+        if(!value.is_string())continue;
+        const auto name=value.get<std::string>();
+        if(name.size()<=48 && name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")==std::string::npos)
+          clean[key]=name;
+      }
+      if(!clean.empty())info["display_probe"]=clean;
+    }
+  }
+  return info;
 }
 std::string loadedFalconHash(std::atomic<bool> &cancel) {
   struct Match { std::string path; unsigned count = 0; } match;
@@ -456,7 +516,12 @@ struct Service::Impl {
             falcon = loadedFalconHash(closing);
           if (hash(falcon)) details["falcon_sha256"] = falcon;
         }
-        const auto fingerprint=hash(resumed)?resumed:digest(std::string(PENCHAT_VERSION)+env.value("platform",std::string())+env.value("payload",Json()).dump()+code+signature.dump()+(details.empty()?std::string():details.dump()));
+        const auto buildPayload = env.value("payload",Json());
+        const auto extendedFlag = buildPayload.is_object() ? buildPayload.value("extended_startup_diagnostics",Json()) : Json();
+        const auto buildTest = buildPayload.is_object() ? buildPayload.value("test_run",std::string()) : std::string();
+        const bool tagged = buildTest.size()==36 && buildTest.find_first_not_of("0123456789abcdef-")==std::string::npos;
+        const bool extended = tagged && extendedFlag.is_boolean() && extendedFlag.get<bool>();
+        const auto fingerprint=hash(resumed)?resumed:digest(std::string(PENCHAT_VERSION)+env.value("platform",std::string())+buildPayload.dump()+code+signature.dump()+(details.empty()?std::string():details.dump())+(extended?runtimeLoadStep(failure):std::string()));
         const auto reportFile=join(join(root,"reports"),fingerprint+".json");
         auto record=readJson(reportFile);const bool retry=failure.value("retry",false);
         const bool recent=record.is_object()&&record.value("fingerprint",std::string())==fingerprint&&nowMs()-record.value("time_ms",int64_t(0))<86400000;
@@ -480,8 +545,11 @@ struct Service::Impl {
             if(allowed.count(value))payload["rescue"][key]=value;
           }
           payload["diagnostics"]=diagnosticSummary(data);
-          const auto buildTest=env.value("payload",Json()).is_object()?env["payload"].value("test_run",std::string()):std::string();
-          if(buildTest.size()==36&&buildTest.find_first_not_of("0123456789abcdef-")==std::string::npos)payload["rescue"]["test_run"]=buildTest;
+          if(extended) {
+            payload["description"]="启动版本回退自动诊断";
+            payload["startup_diagnostics"]=extendedStartup(data,failure,beforeChild);
+          }
+          if(tagged)payload["rescue"]["test_run"]=buildTest;
           if(recent)payload=record.at("payload");
           else {
             unsigned retained=0;privateDir(join(root,"reports"));
@@ -558,6 +626,8 @@ void Service::cancel(){
 void Service::report(const Json &failure,bool retry) {
   std::lock_guard<std::mutex> lock(p_->mutex);if(p_->reportQueue.size()>=32)return;
   auto report = startupDetails(failure);
+  const auto step = runtimeLoadStep(failure);
+  if (!step.empty()) report["runtime_load_step"] = step;
   report["code"] = failure.value("code",std::string("unknown"));
   report["retry"] = retry;
   p_->reportQueue.push_back(std::move(report));

@@ -168,6 +168,26 @@ class Tests(unittest.TestCase):
   report=Server.posts[-1][0]['rescue']
   self.assertNotIn('startup_failure',report)
   self.assertNotIn('startup_stage',report)
+ def test_extended_startup_report_uses_only_structured_evidence(self):
+  self.probe.close()
+  fixture=dict(payload=dict(platform='cv1826-s',extended_startup_diagnostics=True,
+                            test_run='01234567-89ab-4def-8012-3456789abcde'))
+  self.probe=Probe(self.root,self.url,startup_fixture=fixture)
+  (self.probe.data/'lvgl-runtime.log').write_text(
+   'NATIVE_STARTUP stage=display elapsed_ms=12\n'
+   'DISPLAY_PROBE {"mode":"cvi-shared","query_errno":0,"reason":"SECRET_chat"}\n'
+   'penchat-lvgl: SECRET_unstructured\n')
+  self.probe.cmd('report',code='startup',startup_stage='display_initialized',startup_failure='data_init')
+  self.probe.wait(lambda s:s['report']['status']=='sent' and len(Server.posts)==1)
+  payload=Server.posts[-1][0]
+  self.assertEqual(payload['startup_diagnostics']['native_startup'],[dict(stage='display',elapsed_ms=12)])
+  self.assertEqual(payload['startup_diagnostics']['display_probe'],dict(mode='cvi-shared',query_errno=0))
+  self.assertNotIn('SECRET_',json.dumps(payload))
+  self.probe.cmd('report',code='module',startup_failure='runtime_load',runtime_load_step='runtime_integrity')
+  self.probe.wait(lambda s:s['report']['status']=='sent' and len(Server.posts)==2)
+  detail=Server.posts[-1][0]['startup_diagnostics']
+  self.assertEqual(detail['runtime_load_step'],'runtime_integrity')
+  self.assertEqual(detail['native_startup'],[])
  def test_wrong_support_library_cannot_be_forced(self):
   wrong=bytearray(64);wrong[:6]=b'\x7fELF\x01\x01';wrong[18]=40;wrong[37]=4
   _,sha,_=self.release(extra=('assets/scanner/lib/injected.so',wrong));self.listed();self.assertEqual(self.prepared(sha,force=True)['status'],'error')
