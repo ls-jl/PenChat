@@ -22,11 +22,11 @@ class Server(http.server.BaseHTTPRequestHandler):
   body=self.rfile.read(int(self.headers['Content-Length']));self.posts.append((json.loads(body),dict(self.headers)))
   reply=b'{"ok":true}';self.send_response(self.post_status);self.send_header('Content-Length',str(len(reply)));self.end_headers();self.wfile.write(reply)
 class Probe:
- def __init__(self,root,url,retry_unit_ms=1,extra_env=None,abi_bits=64):
+ def __init__(self,root,url,retry_unit_ms=1,extra_env=None,abi_bits=64,startup_fixture=None):
   self.root=pathlib.Path(root);self.data=self.root/'data';self.public=self.root/'public';self.workspace=self.root/'workspace'
   for d in [self.data,self.public,self.workspace]:d.mkdir(exist_ok=True)
   self.p=subprocess.Popen([str(BINARY)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=dict(os.environ,**(extra_env or {})))
-  self.p.stdin.write(json.dumps(dict(root=url,abi_bits=abi_bits,retry_unit_ms=retry_unit_ms,endpoint=url+'logs',data=str(self.data),public=str(self.public),workspace=str(self.workspace)))+'\n');self.p.stdin.flush()
+  self.p.stdin.write(json.dumps(dict(root=url,abi_bits=abi_bits,retry_unit_ms=retry_unit_ms,endpoint=url+'logs',data=str(self.data),public=str(self.public),workspace=str(self.workspace),startup_fixture=startup_fixture))+'\n');self.p.stdin.flush()
   assert json.loads(self.p.stdout.readline())['platform']=='rk3562'
  def cmd(self,op,**data):
   self.p.stdin.write(json.dumps(dict(op=op,**data))+'\n');self.p.stdin.flush();return json.loads(self.p.stdout.readline())
@@ -142,6 +142,32 @@ class Tests(unittest.TestCase):
   self.assertEqual(len(Server.posts),1);body,headers=Server.posts[0];self.assertNotIn('SECRET_',json.dumps(body));self.assertEqual(headers['Authorization'],'Bearer FAKE_RESCUE_TOKEN')
   self.probe.cmd('report',code='startup');time.sleep(.2);self.assertEqual(len(Server.posts),1)
   self.probe.close();self.probe=Probe(self.root,self.url);self.probe.cmd('report',code='startup');time.sleep(.2);self.assertEqual(len(Server.posts),1)
+ def test_startup_failure_phases_are_filtered_and_deduplicated(self):
+  self.probe.close()
+  falcon='5d10e59f6bc8dddb8111cf4f63542ca88b98bce3de0cb8d61d6733e2bf798598'
+  fixture=dict(host_abi='armhf',soc='cv1813h',fixture_falcon_sha256=falcon,
+               payload=dict(platform='cv1826-s',test_run='01234567-89ab-4def-8012-3456789abcde'))
+  self.probe=Probe(self.root,self.url,abi_bits=32,startup_fixture=fixture)
+  cases=[('runtime_load',None),('display_firmware','runtime_loaded'),('compositor_init','runtime_loaded'),
+         ('child_start','runtime_loaded'),('early_exit','screen_configured'),
+         ('first_frame_timeout','interface_initialized'),('touch_open','first_frame_presented')]
+  for index,(failure,stage) in enumerate(cases,1):
+   self.probe.cmd('report',code='startup',startup_failure=failure,startup_stage=stage,
+                  falcon_sha256='f'*64,description='SECRET_CHAT')
+   self.probe.wait(lambda s:s['report']['status']=='sent' and len(Server.posts)==index)
+   report=Server.posts[-1][0]['rescue']
+   self.assertEqual((report['startup_failure'],report.get('startup_stage')),(failure,stage))
+   self.assertEqual((report['host_abi'],report['soc'],report['falcon_sha256'],report['test_run']),
+                    ('armhf','cv1813h',falcon,fixture['payload']['test_run']))
+   self.assertNotIn('SECRET_',json.dumps(Server.posts[-1][0]))
+  self.probe.cmd('report',code='startup',startup_failure='touch_open',startup_stage='first_frame_presented')
+  time.sleep(.2)
+  self.assertEqual(len(Server.posts),len(cases))
+  self.probe.cmd('report',code='startup',startup_failure='SECRET_CHAT',startup_stage='/private/path')
+  self.probe.wait(lambda s:s['report']['status']=='sent' and len(Server.posts)==len(cases)+1)
+  report=Server.posts[-1][0]['rescue']
+  self.assertNotIn('startup_failure',report)
+  self.assertNotIn('startup_stage',report)
  def test_wrong_support_library_cannot_be_forced(self):
   wrong=bytearray(64);wrong[:6]=b'\x7fELF\x01\x01';wrong[18]=40;wrong[37]=4
   _,sha,_=self.release(extra=('assets/scanner/lib/injected.so',wrong));self.listed();self.assertEqual(self.prepared(sha,force=True)['status'],'error')

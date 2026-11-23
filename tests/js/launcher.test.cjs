@@ -30,6 +30,37 @@ function powerFixture(awake=true) {
   f.native.systemOverlay=()=>({supported:true,visible:f.native.panelVisible,power:{...f.native.power}})
   return f
 }
+test('CVI failure before child creation preserves launcher phase on automatic report and retry', async () => {
+  const { page, native, emergency } = fixture()
+  const reports = []
+  emergency.report = report => reports.push({...report})
+  native.status = () => ({alive:false,startup_failure:'display_firmware'})
+  native.start = async () => { throw new Error('CVI Falcon rejected the firmware') }
+  await page.boot()
+  page.retryRescueReport()
+  const report = {code:'startup',startup_stage:'runtime_loaded',startup_failure:'display_firmware'}
+  assert.deepEqual(reports,[report,{...report,retry:true}])
+  page.dispose()
+})
+test('first-frame timeout and native touch open error retain distinct stages', async () => {
+  for (const injected of ['timeout','touch_open']) {
+    const { page, native, emergency } = fixture()
+    await page.boot()
+    const reports = []
+    emergency.report = report => reports.push({...report})
+    native.poll = () => [{type:'startup',stage:'frame',startup_stage:'interface_initialized'}]
+    page.poll()
+    if (injected === 'timeout') page.fail('原生页面启动超时，请重试')
+    else {
+      native.poll = () => [{type:'fatal',error:'touch failed',startup_stage:'first_frame_presented',startup_failure:'touch_open'}]
+      page.poll()
+    }
+    assert.equal(reports.length,1)
+    assert.equal(reports[0].startup_failure,injected==='timeout'?'first_frame_timeout':'touch_open')
+    assert.equal(reports[0].startup_stage,injected==='timeout'?'interface_initialized':'first_frame_presented')
+    page.dispose()
+  }
+})
 test('screen-off retains page/runtime and blocks input without panel or focus notifications', async()=>{
   const f=powerFixture(false);await f.page.boot()
   f.native.poll=()=>[{type:'ready',generation:f.page._generation}];f.page.poll()

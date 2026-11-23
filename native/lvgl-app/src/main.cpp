@@ -70,6 +70,8 @@ int main(int argc, char **argv) {
   int compositorFd = -1, compositorMemory = -1;
 #endif
   bool headless = false,enteredLoop=false;
+  const char *completedStage = "child_started";
+  const char *startupFailure = "screen_configuration";
   std::unique_ptr<Bridge> bridgeOwner;
   try {
   for (int i = 1; i < argc; ++i) {
@@ -163,11 +165,14 @@ int main(int argc, char **argv) {
     auto startup=[&](const char *stage,Json details=Json::object()) {
       const auto elapsed=ticks()-startupAt;
       std::fprintf(stderr,"NATIVE_STARTUP stage=%s elapsed_ms=%lld\n",stage,static_cast<long long>(elapsed));
-      details["stage"]=stage;details["elapsed_ms"]=elapsed;bridge.send("startup",details);
+      details["stage"]=stage;details["startup_stage"]=completedStage;
+      details["elapsed_ms"]=elapsed;bridge.send("startup",details);
     };
     // Give Falcon its real viewport before loading fonts, media or the DB. Its
     // startup cover stays visible until the first native frame is submitted.
     bridge.send("booted", {{"screen", screen.descriptor()},{"version",PENCHAT_VERSION},{"appid",PENCHAT_APP_ID}});
+    completedStage = "screen_configured";
+    startupFailure = "display_init";
     startup("display");
     lv_init();
     lv_tick_set_cb([]() -> uint32_t { return uint32_t(ticks()); });
@@ -181,6 +186,8 @@ int main(int argc, char **argv) {
     Input input;
     const auto displayInfo=display.information();
     std::fprintf(stderr,"DISPLAY_PROBE %s\n",displayInfo.dump().c_str());
+    completedStage = "display_initialized";
+    startupFailure = "data_init";
     startup("data",{{"display",displayInfo}});
     BackupRestore::recover(data,BackupRestore::publicDirectory(data));
     Database db(join(data, "penchat.db"));
@@ -191,11 +198,15 @@ int main(int argc, char **argv) {
     uiMetrics = UiMetrics(uiMetrics.densityPercent(), uiMetrics.scalePercent(), savedTextScale(db.settings()));
     const auto appearance=db.settings().value("theme_mode",Json());
     theme::setMode(appearance.is_string()?theme::parse(appearance.get<std::string>()):theme::Mode::Dark);
+    completedStage = "data_initialized";
+    startupFailure = "interface_init";
     startup("interface");
     App app(db, bridge, display, input, screen, workspace, data, fontPath,
             resources, !headless, parsedConfiguration, uiMetrics);
     if (!demo.empty())
       app.demo(fileText(demo));
+    completedStage = "interface_initialized";
+    startupFailure = "first_frame";
     startup("frame");
     int frame = 0;
     std::string exitReason="normal";
@@ -216,6 +227,8 @@ int main(int argc, char **argv) {
       display.check();
       if(!firstFrameReported&&display.presented()) {
         firstFrameReported=true;
+        completedStage = "first_frame_presented";
+        startupFailure = "runtime";
         std::fprintf(stderr,"NATIVE_STARTUP stage=presented elapsed_ms=%lld\n",static_cast<long long>(ticks()-startupAt));
       }
       if (snapshotRequested) {
@@ -254,7 +267,8 @@ int main(int argc, char **argv) {
       {"reason",enteredLoop?"runtime_error":"startup_error"},{"phase","exception"},{"time_ms",nowMs()}}).dump());}catch(...){}
     diagnosticRecord("lifecycle", enteredLoop?"runtime_error":"startup_error"); flushDiagnostics();
     std::cerr << "penchat-lvgl: " << e.what() << std::endl;
-    Json failure={{"error",e.what()}};
+    if(dynamic_cast<const NativeTouchOpenError *>(&e))startupFailure = "touch_open";
+    Json failure={{"error",e.what()},{"startup_stage",completedStage},{"startup_failure",startupFailure}};
     if(const auto display=dynamic_cast<const camera::DisplayInitializationError *>(&e)) {
       failure["display"]=displayInformationJson(display->info);
       std::fprintf(stderr,"DISPLAY_PROBE %s\n",failure["display"].dump().c_str());

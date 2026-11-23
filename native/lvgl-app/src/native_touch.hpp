@@ -1,6 +1,10 @@
 #pragma once
 #include "common.hpp"
 namespace penchat {
+class NativeTouchOpenError : public std::runtime_error {
+public:
+  using std::runtime_error::runtime_error;
+};
 inline std::pair<int, int> logicalTouch(const Screen &s, int rawX, int rawY) {
   const int x = rawX - s.touchXoffset, y = rawY - s.touchYoffset;
   if (s.touchRotation == 270) return {s.width - 1 - y, x};

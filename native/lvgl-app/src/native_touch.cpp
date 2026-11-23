@@ -124,7 +124,7 @@ void NativeTouch::open() {
     }
     ::close(candidate);
   }
-  throw std::runtime_error("无法打开原生触摸设备，请检查设备连接或权限");
+  throw NativeTouchOpenError("无法打开原生触摸设备，请检查设备连接或权限");
 }
 std::vector<Json> NativeTouch::poll(bool foreground, int reservedTop) {
   std::vector<Json> out;

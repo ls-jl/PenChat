@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Stage only ABI-selected rescue bridges; the normal runtime is lazy-loaded."""
-import argparse,hashlib,json,pathlib,shutil,subprocess
+import argparse,hashlib,json,os,pathlib,shutil,subprocess,uuid
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 p=argparse.ArgumentParser(description=__doc__);p.add_argument('target',choices=['rk3562','cv1826-s']);p.add_argument('stage',type=pathlib.Path);a=p.parse_args()
 stage=a.stage.resolve()
+test_run=os.environ.get('PENCHAT_RESCUE_TEST_RUN')
+if test_run and str(uuid.UUID(test_run))!=test_run:
+    raise ValueError('PENCHAT_RESCUE_TEST_RUN must be a canonical UUID')
 def stripped(source,target):
     strip=subprocess.check_output(['bash','-c','source scripts/native-target.sh "$1"; printf "%s" "$PENCHAT_BUILD_STRIP"','stage',target],cwd=ROOT,text=True)
     shutil.copy2(source,stage/'rescue-stripping.tmp')
@@ -21,5 +24,8 @@ digest=hashlib.sha256(runtime).hexdigest();relative='assets/runtime/libpenchat_r
 shutil.rmtree(stage/'assets/runtime',ignore_errors=True);(stage/'assets/runtime').mkdir(parents=True)
 (stage/relative).write_bytes(runtime)
 (stage/'assets/rescue').mkdir(parents=True,exist_ok=True)
-(stage/'assets/rescue/payload.json').write_text(json.dumps({'format':1,'platform':a.target,'abi_bits':64 if a.target=='rk3562' else 32,'runtime':relative,'runtime_sha256':digest},indent=2)+'\n')
+payload={'format':1,'platform':a.target,'abi_bits':64 if a.target=='rk3562' else 32,'runtime':relative,'runtime_sha256':digest}
+if test_run:
+    payload['test_run']=test_run
+(stage/'assets/rescue/payload.json').write_text(json.dumps(payload,indent=2)+'\n')
 print('Rescue ABI pair and lazy runtime staged:',a.target)

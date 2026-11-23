@@ -195,7 +195,7 @@ export default {
     cancelRescue() { this.ensureRescueController().cancel();this.rescueMessage='操作已取消' },
     async closeRescue() { if(this.rescueBusy||this.rescueDialog)return;this.ensureRescueController().cancel();this.rescueOpen=false;this.rescueSelected=null;this.rescueDialog='';if(this.rescueFromUpdate){this.rescueFromUpdate=false;this._returnToUpdate=true;await this.boot()} },
     checkRescueInstall() { if(!this.rescueDialog)this.ensureRescueController().check() },
-    retryRescueReport() { rescue.report({code:this._rescueFailureCode||'startup',retry:true});this.watchRescue() },
+    retryRescueReport() { rescue.report(Object.assign({code:'startup'},this._failureReport,{retry:true}));this.watchRescue() },
     hidePage() {
       if (!this.visible) return
       if (this.keyboardOpen && !this.officialInline) this._legacyOfficialHidden = true
@@ -268,6 +268,8 @@ export default {
     async boot() {
       if (this._starting || this.running || this._disposed) return
       this._starting = true
+      this._startupPhase = 'bootstrap'
+      this._startupStage = ''
       clearInterval(this._rescuePoll);this._rescuePoll=null;this.rescueOpen=false
       if (this.stopOcr() === false) {
         this._starting = false; this.fail('系统扫描资源尚未释放，请重试'); return
@@ -298,10 +300,12 @@ export default {
         this._startupPhase='module'
         launcher=rescue.loadRuntime()
         this._startupPhase='startup'
+        this._startupStage='runtime_loaded'
         if (this._disposed) return
         let workspace = String(globalThis.$workspace || '')
         try { let info = pm.getPackageInfo(appConfig.appid); if (typeof info === 'string') info = JSON.parse(info); if (info && info.installPath) workspace = String(info.installPath) } catch (err) {}
         const started = await launcher.start({ workspace, dataDir: String(globalThis.$dataDir || ''), ownerGeneration: generation })
+        this._startupStage = started && started.ready === true ? 'first_frame_presented' : 'child_started'
         if(started&&started.runtimeId)this._runtimeId=started.runtimeId
         if (this._disposed) {
           if(this._detached) {
@@ -340,8 +344,8 @@ export default {
             this.send('display.area', { x: 0, y: 0, width: screen.width, height: screen.height })
           }
           else if (event.type === 'appearance') this.applyAppearance(event)
-          else if (event.type === 'startup') { if(event.display)this._displayInfo=event.display; this.startupText = ({ display: '正在准备显示…', data: '正在读取数据…', interface: '正在准备页面…', frame: '正在显示页面…' })[event.stage] || '正在打开…' }
-          else if (event.type === 'ready') { this.nativeReady = true; this.syncWindowFocus(true); this.syncInputFocus(true); clearTimeout(this._readyTimer); this._readyTimer = null; if(this._returnBackupResult){this.send('backup.return',this._returnBackupResult);this._returnBackupResult=null} if(this._returnToUpdate){this._returnToUpdate=false;this.send('update.open')} if (this._pendingUpdateResult) { this.send('update.install.result', this._pendingUpdateResult); this._pendingUpdateResult = null } }
+          else if (event.type === 'startup') { if(event.display)this._displayInfo=event.display; if(event.startup_stage)this._startupStage=event.startup_stage; this.startupText = ({ display: '正在准备显示…', data: '正在读取数据…', interface: '正在准备页面…', frame: '正在显示页面…' })[event.stage] || '正在打开…' }
+          else if (event.type === 'ready') { this.nativeReady = true; this._startupStage='first_frame_presented'; this.syncWindowFocus(true); this.syncInputFocus(true); clearTimeout(this._readyTimer); this._readyTimer = null; if(this._returnBackupResult){this.send('backup.return',this._returnBackupResult);this._returnBackupResult=null} if(this._returnToUpdate){this._returnToUpdate=false;this.send('update.open')} if (this._pendingUpdateResult) { this.send('update.install.result', this._pendingUpdateResult); this._pendingUpdateResult = null } }
           else if (event.type === 'editor.state') this.editorState(event)
           else if (event.type === 'navigation.state') this.navigationState(event)
           else if (event.type === 'keyboard.open') this.openKeyboard(event)
@@ -373,9 +377,9 @@ export default {
           else if (event.type === 'rescue.open') {this.openRollback(event);break}
           else if (event.type === 'update.install') this.installUpdate(event)
           else if (event.type === 'finish') this.finish()
-          else if (event.type === 'fatal') { if(!this.errorText&&event.display)this._displayInfo=event.display; this.fail(event.error || '原生页面启动失败') }
+          else if (event.type === 'fatal') { if(!this.errorText&&event.display)this._displayInfo=event.display; this.fail(event.error || '原生页面启动失败',event) }
           else if(event.type==='exit'&&this._restoring){if(!this._restoreRestarting)this.finishBackupRestore({operation:this._restoring,ok:false,message:'上次还原结果待核对'})}
-          else if (event.type === 'exit' && !this._updating && this.running) this.fail(event.status < 0 ? '原生程序意外退出，请重试' : `原生程序已退出（${event.status}）`)
+          else if (event.type === 'exit' && !this._updating && this.running) this.fail(event.status < 0 ? '原生程序意外退出，请重试' : `原生程序已退出（${event.status}）`,{startup_failure:this.nativeReady?'runtime':this._startupStage==='child_started'?'child_start':'early_exit'})
         }
       } catch (err) { this.fail('原生页面通信失败') }
     },
@@ -922,10 +926,21 @@ export default {
         start()
       } catch (_) { this.cancelOfficialKeyboard('未能打开官方键盘，输入已保留') }
     },
-    fail(message) {
+    fail(message, details = {}) {
       if(this.errorText)return // Retain the first failure until an explicit retry.
       const failureCode=this.rescueEnv.failure||(this.nativeReady?'runtime':String(message).includes('超时')?'timeout':this._startupPhase==='module'?'module':'startup')
-      this._rescueFailureCode=failureCode
+      let category = details.startup_failure
+      let completedStage = details.startup_stage || this._startupStage
+      if (!category && this._startupPhase === 'startup' && !this.running) {
+        try {
+          const status = launcher.status()
+          category = status.startup_failure
+          if (category && status.startup_stage) completedStage = status.startup_stage
+        } catch (_) {}
+      }
+      if (!category && failureCode === 'module') category = 'runtime_load'
+      if (!category && failureCode === 'timeout') category = this._startupStage === 'interface_initialized' ? 'first_frame_timeout' : 'startup_timeout'
+      this._failureReport = {code:failureCode,startup_stage:completedStage,startup_failure:category}
       this._nativeImage = false
       this.setBackPolicy(true)
       this.setNativeEditorPolicy(false)
@@ -937,7 +952,7 @@ export default {
       clearInterval(this._poll); clearTimeout(this._readyTimer)
       this._poll = null; this._readyTimer = null
       this.stopRuntime(true).catch(() => {})
-      try{rescue.report({code:failureCode});this.watchRescue()}catch(_){}
+      try{rescue.report(this._failureReport);this.watchRescue()}catch(_){}
     },
     async retry() { if (this._updateInstalled) { rescue.reopen(); return }; if (this._starting) return; await this.stopRuntime(true); this.running = false; this.boot() },
     finish() {

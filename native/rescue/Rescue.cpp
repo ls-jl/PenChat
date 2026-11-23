@@ -10,6 +10,7 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <link.h>
 #include <set>
 #include <sqlite3.h>
 #include <sys/stat.h>
@@ -62,6 +63,39 @@ bool leaf(const std::string &s) {
   return !s.empty()&&s!="."&&s!=".."&&s.size()<240&&s.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")==std::string::npos;
 }
 bool hash(const std::string &s){return s.size()==64&&s.find_first_not_of("0123456789abcdef")==std::string::npos;}
+Json startupDetails(const Json &failure) {
+  static const std::set<std::string> stages{
+    "runtime_loaded", "child_started", "screen_configured", "firmware_verified", "display_initialized",
+    "data_initialized", "interface_initialized", "first_frame_presented"};
+  static const std::set<std::string> categories{
+    "runtime_load", "hardware_identity", "screen_configuration", "display_firmware",
+    "compositor_init", "native_elf", "child_start", "display_init", "data_init",
+    "interface_init", "first_frame", "first_frame_timeout", "startup_timeout",
+    "early_exit", "touch_open", "runtime"};
+  Json details = Json::object();
+  for (const auto &field : {std::make_pair("startup_stage", &stages),
+                            std::make_pair("startup_failure", &categories)}) {
+    const auto value = failure.value(field.first, Json());
+    if (value.is_string() && field.second->count(value.get<std::string>()))
+      details[field.first] = value;
+  }
+  return details;
+}
+std::string loadedFalconHash(std::atomic<bool> &cancel) {
+  struct Match { std::string path; unsigned count = 0; } match;
+  dl_iterate_phdr([](dl_phdr_info *module, size_t, void *context) {
+    auto &found = *static_cast<Match *>(context);
+    const std::string path = module->dlpi_name;
+    if (path.substr(path.find_last_of('/') + 1) == "libfalcon.so") {
+      ++found.count;
+      found.path = path;
+    }
+    return 0;
+  }, &match);
+  if (match.count != 1) return {};
+  try { return updates::fileHash(match.path, cancel); }
+  catch (...) { return {}; }
+}
 void elfBytes(const std::string &bytes,const std::string &platform) {
   if(bytes.size()<52||bytes.compare(0,4,"\177ELF")||bytes[5]!=1)fail("原生文件不是有效的 ELF");
   const auto machine=unsigned(uint8_t(bytes[18]))|(unsigned(uint8_t(bytes[19]))<<8);
@@ -200,6 +234,11 @@ Json environment(const std::string &workspace,const std::string &modelPath,const
   const auto identity=platform::identify(model,compatible);
   const std::string platform=identity.packageTarget();
   env["platform"]=platform;env["hardware_family"]=identity.name();env["soc"]=identity.soc;
+#if defined(__arm__) && defined(__ARM_PCS_VFP)
+  env["host_abi"] = "armhf";
+#elif defined(__aarch64__)
+  env["host_abi"] = "aarch64";
+#endif
   const unsigned requiredBits=platform=="rk3562"?64:platform=="cv1826-s"?32:0;
   env["catalog_compatible"]=requiredBits!=0&&requiredBits==sizeof(void*)*8;
   try {
@@ -392,12 +431,32 @@ struct Service::Impl {
       Json failure;{std::unique_lock<std::mutex> lock(mutex);cv.wait(lock,[this]{return closing||!reportQueue.empty();});if(closing)return;failure=reportQueue.front();reportQueue.pop_front();reportBusy=true;}
       try {
         privateDir(root);privateDir(join(root,"reports"));
-        const std::set<std::string> codes={"startup","runtime","architecture_mismatch","module","native_elf","payload_metadata","screen_configuration","timeout","unknown"};
+        const std::set<std::string> codes={"startup","runtime","architecture_mismatch","module","native_elf","payload_metadata","screen_configuration","timeout","unsupported_hardware","unsupported_host_abi","unknown"};
         auto code=failure.value("code",std::string("unknown"));if(!codes.count(code))code="unknown";
-        const auto last=readJson(join(data,"last-exit.json"));Json signature=Json::object();
-        for(const char *key:{"status","signal"})if(last.is_object()&&last.contains(key)&&last[key].is_number_integer())signature[key]=last[key];
         const auto resumed=failure.value("fingerprint",std::string());
-        const auto fingerprint=hash(resumed)?resumed:digest(std::string(PENCHAT_VERSION)+env.value("platform",std::string())+env.value("payload",Json()).dump()+code+signature.dump());
+        auto details = startupDetails(failure);
+        const auto stage = details.value("startup_stage", std::string());
+        const auto category = details.value("startup_failure", std::string());
+        const bool beforeChild = category == "runtime_load" || category == "hardware_identity" ||
+          category == "display_firmware" || category == "native_elf" || stage == "runtime_loaded" ||
+          stage == "firmware_verified";
+        const auto exit = beforeChild ? Json() : readJson(join(data,"last-exit.json"));
+        Json signature=Json::object();
+        for(const char *key:{"status","signal"})if(exit.is_object()&&exit.contains(key)&&exit[key].is_number_integer())signature[key]=exit[key];
+        if (!hash(resumed)) {
+          const auto hostAbi = env.value("host_abi", std::string());
+          if (hostAbi == "armhf" || hostAbi == "aarch64") details["host_abi"] = hostAbi;
+          const auto soc = env.value("soc", std::string());
+          if (!soc.empty()) details["soc"] = soc;
+          std::string falcon;
+#ifndef PENCHAT_NATIVE_DEVICE
+          falcon = env.value("fixture_falcon_sha256", std::string());
+#endif
+          if (falcon.empty() && env.value("platform", std::string()) == "cv1826-s")
+            falcon = loadedFalconHash(closing);
+          if (hash(falcon)) details["falcon_sha256"] = falcon;
+        }
+        const auto fingerprint=hash(resumed)?resumed:digest(std::string(PENCHAT_VERSION)+env.value("platform",std::string())+env.value("payload",Json()).dump()+code+signature.dump()+(details.empty()?std::string():details.dump()));
         const auto reportFile=join(join(root,"reports"),fingerprint+".json");
         auto record=readJson(reportFile);const bool retry=failure.value("retry",false);
         const bool recent=record.is_object()&&record.value("fingerprint",std::string())==fingerprint&&nowMs()-record.value("time_ms",int64_t(0))<86400000;
@@ -409,7 +468,8 @@ struct Service::Impl {
             {"app",{{"appid",PENCHAT_APP_ID},{"name",PENCHAT_NAME},{"version",PENCHAT_VERSION},{"platform","linux-rescue"}}},{"description","启动版本回退自动精简诊断"},
             {"screen",env.value("screen",Json())},{"rescue",{{"code",code},{"platform",env["platform"]},{"abi_bits",env["abi_bits"]},
               {"package_platform",env.value("payload",Json()).is_object()?env["payload"].value("platform",std::string()):std::string()}}}};
-          auto exit=readJson(join(data,"last-exit.json"));for(const char *key:{"status","pid","runtimeId","ownerGeneration","time_ms"})if(exit.is_object()&&exit.contains(key)&&exit[key].is_number())payload["rescue"][key]=exit[key];
+          payload["rescue"].update(details);
+          for(const char *key:{"status","pid","runtimeId","ownerGeneration","time_ms"})if(exit.is_object()&&exit.contains(key)&&exit[key].is_number())payload["rescue"][key]=exit[key];
           for(const char *key:{"wait_errno","wait_status","requested_signal","native_signal","native_fault_signal"})
             if(exit.is_object()&&exit.contains(key)&&exit[key].is_number_integer())payload["rescue"][key]=exit[key];
           for(const char *key:{"wait_status_available","ipc_eof"})
@@ -497,7 +557,11 @@ void Service::cancel(){
 }
 void Service::report(const Json &failure,bool retry) {
   std::lock_guard<std::mutex> lock(p_->mutex);if(p_->reportQueue.size()>=32)return;
-  Json report={{"code",failure.value("code",std::string("unknown"))},{"retry",retry}};p_->reportQueue.push_back(report);p_->cv.notify_all();
+  auto report = startupDetails(failure);
+  report["code"] = failure.value("code",std::string("unknown"));
+  report["retry"] = retry;
+  p_->reportQueue.push_back(std::move(report));
+  p_->cv.notify_all();
 }
 Json Service::authorize(const Json &ticket) {
   p_->requireHostAbi();

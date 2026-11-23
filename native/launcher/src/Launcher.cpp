@@ -81,6 +81,7 @@ class Launcher : public JQBaseObject {
 #endif
   }
   Bson lastExit_;
+  std::string launcherStage_,launcherFailure_;
   bool exitPending_=false;
   std::string exitReason_;
   bool lastFocused_=false,lastPanel_=false,pageAttached_=false;
@@ -222,6 +223,8 @@ public:
   }
   void start(JQAsyncInfo &info) {
     std::lock_guard<std::mutex> lock(mutex_);
+    launcherStage_ = "runtime_loaded";
+    launcherFailure_.clear();
     if(!screenPower_.running())screenPower_.start([this](const penchat::ScreenPower::State &state){publishPower(state);});
     auto o = info[0];
     auto workspace = o["workspace"].string_value(),
@@ -247,27 +250,41 @@ public:
 #else
     const bool executableMatches=penchat::runtimeExecutableMatches(binary.c_str(),64,183);
 #endif
-    if(!executableMatches){info.postError("原生程序不存在或架构不匹配，请使用版本回退");return;}
+    if(!executableMatches){launcherFailure_="native_elf";info.postError("原生程序不存在或架构不匹配，请使用版本回退");return;}
 #endif
     chmod(binary.c_str(), 0755);
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair)) {
+      launcherFailure_ = "child_start";
       info.postError("socketpair failed");
       return;
     }
 #ifdef PENCHAT_CVI_PLATFORM
     try {
+      launcherFailure_ = "hardware_identity";
       const auto hardware=penchat::platform::identify(penchat::fileText("/proc/device-tree/model",4096),penchat::fileText("/proc/device-tree/compatible",4096));
       if(ownId_!=PENCHAT_APP_ID||hardware.family!=penchat::platform::Family::Cvi)
         throw std::runtime_error("CVI compositor hardware/application identity mismatch");
+      launcherFailure_ = "screen_configuration";
       const auto screen=penchat::Screen::fromConfig(penchat::Json::parse(penchat::fileText("/etc/miniapp/resources/cfg.json",65536)),true);
+      launcherStage_ = "screen_configured";
+      launcherFailure_ = "display_firmware";
       const auto slot=penchat_compositor::locateCviDisplay();
+      launcherStage_ = "firmware_verified";
+      launcherFailure_ = "compositor_init";
       pinDisplayRelay();
       penchat_compositor::Composite::instance().start(slot,screen.width,screen.height,[&](int socket,int shared) {
-        pid_=penchat_compositor::spawnApplication(binary,socket,shared,pair[1],data,workspace);
+        try {
+          pid_=penchat_compositor::spawnApplication(binary,socket,shared,pair[1],data,workspace);
+          launcherStage_ = "child_started";
+        } catch (...) {
+          launcherFailure_ = "child_start";
+          throw;
+        }
         return pid_;
       });
       close(pair[1]); fd_=pair[0]; focusSequence_=0; generation_=0;
+      launcherFailure_.clear();
     } catch(const std::exception& error) {
       close(pair[0]);close(pair[1]);stopLocked();info.postError(error.what());return;
     }
@@ -301,6 +318,7 @@ public:
     close(pair[1]);
     if (child < 0) {
       close(pair[0]);
+      launcherFailure_ = "child_start";
       info.postError("fork failed");
       return;
     }
@@ -361,6 +379,8 @@ public:
     std::lock_guard<std::mutex> lock(mutex_);
     reap();
     Bson::object state{{"runtimeId",lease_.runtime()},{"ownerGeneration",lease_.generation()},{"lastExit",lastExit_},{"alive", pid_ > 0 && fd_ >= 0}, {"pid", int(pid_)},{"ready",ready_},{"screen",screenDescriptor_},{"head_route_error",headRoute_.failure()},{"head_route_clients",int(headRoute_.clients())},{"observer_active",observingPen_}};
+    state["startup_stage"] = launcherStage_;
+    state["startup_failure"] = launcherFailure_;
 #ifdef PENCHAT_CVI_PLATFORM
     const auto compositor=penchat_compositor::Composite::instance().stats();
     state["display_frames"]=int(compositor.outputFrames);state["system_frames"]=int(compositor.systemFrames);
