@@ -30,6 +30,11 @@ shutil.rmtree(stage/'assets/runtime',ignore_errors=True);(stage/'assets/runtime'
 payload={'format':1,'platform':a.target,'abi_bits':64 if a.target=='rk3562' else 32,'runtime':relative,'runtime_sha256':digest}
 if test_run:
     payload['test_run']=test_run
+if extended and a.target=='cv1826-s':
+    subprocess.run(['cmake','--build',str(ROOT/'build'/a.target),'--target','penchat-field-upload','-j4'],check=True)
+    helper=stripped(ROOT/'build'/a.target/'rescue/penchat-field-upload',a.target)
+    (stage/'assets/rescue/penchat-field-upload').write_bytes(helper)
+    payload.update(independent_reporter=True,reporter_sha256=hashlib.sha256(helper).hexdigest())
 if extended:
     payload['extended_startup_diagnostics']=True
 (stage/'assets/rescue/payload.json').write_text(json.dumps(payload,indent=2)+'\n')

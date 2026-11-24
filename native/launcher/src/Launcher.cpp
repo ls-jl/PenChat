@@ -269,6 +269,11 @@ public:
       const auto screen=penchat::Screen::fromConfig(penchat::Json::parse(penchat::fileText("/etc/miniapp/resources/cfg.json",65536)),true);
       launcherStage_ = "screen_configured";
       launcherFailure_ = "display_firmware";
+      if(o["observeY08"].bool_value()){
+        launcherStage_="firmware_verified";
+        launcherFailure_="display_source_layout";
+        throw std::runtime_error("已识别 S7 Pro 固件，正在诊断显示缓冲格式");
+      }
       const auto slot=penchat_compositor::locateCviDisplay();
       launcherStage_ = "firmware_verified";
       launcherFailure_ = "compositor_init";
@@ -322,6 +327,7 @@ public:
       info.postError("fork failed");
       return;
     }
+    launcherStage_ = "child_started";
     pid_ = child;
     fd_ = pair[0];
 #endif

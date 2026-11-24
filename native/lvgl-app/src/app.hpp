@@ -481,7 +481,7 @@ class App {
   InputFocusTrace inputFocusTrace_;
   void recordInputFocus(InputFocusTrace::Reason reason, bool value, uint64_t sequence=0);
   Json inputFocusDiagnostics() const;
-  bool inputFocused_ = false, startupReadyPending_ = false;
+  bool inputFocused_ = false, startupReadyPending_ = false, touchReadyReported_ = false;
   bool touchLeaseActive_ = false;
   void cancelNativeInteraction(bool preserveSettledReadSelection=false);
   void updateInputFocus();

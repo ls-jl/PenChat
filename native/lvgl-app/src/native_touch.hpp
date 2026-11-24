@@ -40,6 +40,7 @@ class NativeTouch {
   Screen screen_;
   TouchFrames frames_;
   int fd_ = -1;
+  bool firstOpen_ = false;
   bool enabled_ = false;
   std::string device_;
   void open();

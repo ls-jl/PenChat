@@ -53,6 +53,26 @@ class Tests(unittest.TestCase):
   self.probe=Probe(self.root,self.url)
   with sqlite3.connect(self.probe.data/'penchat.db') as db:db.execute('create table schema_meta(key text,value text)');db.execute("insert into schema_meta values('schema_version','3')")
  def tearDown(self):self.probe.close();self.temp.cleanup()
+ def test_tagged_source_layout_preserves_only_owned_surface_observation(self):
+  self.probe.close()
+  fixture=dict(platform='rk3562',host_abi='armhf',soc='cv1813h',fixture_falcon_sha256='5d10e59f6bc8dddb8111cf4f63542ca88b98bce3de0cb8d61d6733e2bf798598',
+               payload=dict(platform='cv1826-s',extended_startup_diagnostics=True,test_run='01234567-89ab-4def-8012-3456789abcde'))
+  self.probe=Probe(self.root,self.url,abi_bits=32,startup_fixture=fixture)
+  self.probe.cmd('report',code='startup',startup_stage='firmware_verified',startup_failure='display_source_layout',
+                 surface_observation='handle_available',surface_handle='PRIVATE_HANDLE')
+  self.probe.wait(lambda s:s['report'].get('status')=='sent')
+  payload=Server.posts[-1][0]
+  self.assertEqual(payload['rescue']['surface_observation'],'handle_available')
+  self.assertEqual(payload['startup_diagnostics']['display_observation']['source_layout'],'unverified')
+  self.assertNotIn('PRIVATE_HANDLE',json.dumps(payload))
+ def test_fast_exit_uses_matching_native_pid_only(self):
+  for pid,expected in ((701,'early_exit'),(700,'data_init')):
+   (self.probe.data/'native-exit.json').write_text(json.dumps(dict(pid=700,startup_failure='data_init',startup_stage='display_initialized')))
+   (self.probe.data/'last-exit.json').write_text(json.dumps(dict(pid=700)))
+   self.probe.cmd('report',code='startup',exit_pid=pid,startup_failure='early_exit')
+   until=time.monotonic()+5
+   while not any(p['rescue'].get('startup_failure')==expected for p,_ in Server.posts) and time.monotonic()<until: time.sleep(.03)
+   self.assertTrue(any(p['rescue'].get('startup_failure')==expected for p,_ in Server.posts),expected)
  def release(self,version='0.3.2',machine=183,compatible=True,extra=None):
   elf=bytearray(64);elf[:6]=b'\x7fELF\x02\x01';elf[18:20]=machine.to_bytes(2,'little')
   path=self.root/'package.amr'

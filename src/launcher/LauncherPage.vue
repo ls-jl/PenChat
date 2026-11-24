@@ -1,6 +1,7 @@
 <template>
   <div class="native-page" :style="pageStyle">
     <hole v-if="!errorText && !rescueOpen" class="native-hole" :style="officialInline ? officialHoleStyle : nativeAreaStyle"></hole>
+    <surface v-if="rescueEnv.y08_candidate && !errorText && !rescueOpen" ref="fieldSurface" class="field-surface"></surface>
     <div v-if="officialInline" class="official-backing" :style="officialBackingStyle"></div>
     <div v-if="officialInline" class="official-editor" :style="appearanceStyles.officialPanel">
       <input v-if="officialSingleLine" :key="officialControlKey" ref="officialInput" class="official-input" :style="officialInputStyle" :type="officialSensitive ? 'password' : 'text'" :value="officialInitialText" :inputType="officialInputType" :maxlength="officialLimit" :autofocus="true" :softInputEnable="true" :showCursor="false" cursorColor="transparent" @input="officialInputHandlers.input" @confirm="officialInputHandlers.confirm" />
@@ -297,6 +298,10 @@ export default {
         this.rescueEnv=rescue.bootstrap()
         if(this.rescueEnv.screen)this.applyNativeScreen(this.rescueEnv.screen)
         if(!this.rescueEnv.compatible)throw new Error('当前包与设备不匹配，或主程序不可用。')
+        if(this.rescueEnv.y08_candidate) {
+          this._surfaceObservation=await this.observeFieldSurface(generation)
+          if(this._disposed||this._generation!==generation)return
+        }
         this._startupPhase='module'
         launcher=rescue.loadRuntime()
         this._startupPhase='startup'
@@ -304,7 +309,7 @@ export default {
         if (this._disposed) return
         let workspace = String(globalThis.$workspace || '')
         try { let info = pm.getPackageInfo(appConfig.appid); if (typeof info === 'string') info = JSON.parse(info); if (info && info.installPath) workspace = String(info.installPath) } catch (err) {}
-        const started = await launcher.start({ workspace, dataDir: String(globalThis.$dataDir || ''), ownerGeneration: generation })
+        const started = await launcher.start({ workspace, dataDir: String(globalThis.$dataDir || ''), ownerGeneration: generation, observeY08: this.rescueEnv.y08_candidate === true })
         this._startupStage = started && started.ready === true ? 'first_frame_presented' : 'child_started'
         if(started&&started.runtimeId)this._runtimeId=started.runtimeId
         if (this._disposed) {
@@ -346,6 +351,12 @@ export default {
           else if (event.type === 'appearance') this.applyAppearance(event)
           else if (event.type === 'startup') { if(event.display)this._displayInfo=event.display; if(event.startup_stage)this._startupStage=event.startup_stage; this.startupText = ({ display: '正在准备显示…', data: '正在读取数据…', interface: '正在准备页面…', frame: '正在显示页面…' })[event.stage] || '正在打开…' }
           else if (event.type === 'ready') { this.nativeReady = true; this._startupStage='first_frame_presented'; this.syncWindowFocus(true); this.syncInputFocus(true); clearTimeout(this._readyTimer); this._readyTimer = null; if(this._returnBackupResult){this.send('backup.return',this._returnBackupResult);this._returnBackupResult=null} if(this._returnToUpdate){this._returnToUpdate=false;this.send('update.open')} if (this._pendingUpdateResult) { this.send('update.install.result', this._pendingUpdateResult); this._pendingUpdateResult = null } }
+          else if(event.type==='touch.opened' && this.nativeReady && this.rescueEnv.y08_candidate) {
+            try {rescue.report({code:'candidate_ready', startup_stage:'first_frame_presented'})}catch(_){}
+          }
+          else if (event.type === 'field.error' && this.rescueEnv.payload && this.rescueEnv.payload.independent_reporter) {
+            try { rescue.report(Object.assign({}, event, {code:'runtime'})) } catch (_) {}
+          }
           else if (event.type === 'editor.state') this.editorState(event)
           else if (event.type === 'navigation.state') this.navigationState(event)
           else if (event.type === 'keyboard.open') this.openKeyboard(event)
@@ -379,7 +390,7 @@ export default {
           else if (event.type === 'finish') this.finish()
           else if (event.type === 'fatal') { if(!this.errorText&&event.display)this._displayInfo=event.display; this.fail(event.error || '原生页面启动失败',event) }
           else if(event.type==='exit'&&this._restoring){if(!this._restoreRestarting)this.finishBackupRestore({operation:this._restoring,ok:false,message:'上次还原结果待核对'})}
-          else if (event.type === 'exit' && !this._updating && this.running) this.fail(event.status < 0 ? '原生程序意外退出，请重试' : `原生程序已退出（${event.status}）`,{startup_failure:this.nativeReady?'runtime':this._startupStage==='child_started'?'child_start':'early_exit'})
+          else if (event.type === 'exit' && !this._updating && this.running) this.fail(event.status < 0 ? '原生程序意外退出，请重试' : `原生程序已退出（${event.status}）`,{exit_pid:event.pid,startup_failure:this.nativeReady?'runtime':this._startupStage==='child_started'?'child_start':'early_exit'})
         }
       } catch (err) { this.fail('原生页面通信失败') }
     },
@@ -926,6 +937,23 @@ export default {
         start()
       } catch (_) { this.cancelOfficialKeyboard('未能打开官方键盘，输入已保留') }
     },
+    async observeFieldSurface(generation) {
+      // Only test the package's own element. Never transport pixels or expose a native handle.
+      let observation = 'element_missing'
+      for (let attempt = 0; attempt < 8; ++attempt) {
+        await new Promise(resolve => setTimeout(resolve, 32))
+        if (this._disposed || this._generation !== generation) return 'detached'
+        const view = this.$refs && this.$refs.fieldSurface
+        if (!view) continue
+        if (typeof view.getSurface !== 'function') return 'getter_missing'
+        try {
+          const handle = view.getSurface()
+          if (typeof handle === 'number' && Number.isInteger(handle) && handle !== 0) return 'handle_available'
+          observation = 'handle_unavailable'
+        } catch (_) { observation = 'getter_failed' }
+      }
+      return observation
+    },
     fail(message, details = {}) {
       if(this.errorText)return // Retain the first failure until an explicit retry.
       const failureCode=this.rescueEnv.failure||(this.nativeReady?'runtime':String(message).includes('超时')?'timeout':this._startupPhase==='module'?'module':'startup')
@@ -941,6 +969,8 @@ export default {
       if (!category && failureCode === 'module') category = 'runtime_load'
       if (!category && failureCode === 'timeout') category = this._startupStage === 'interface_initialized' ? 'first_frame_timeout' : 'startup_timeout'
       this._failureReport = {code:failureCode,startup_stage:completedStage,startup_failure:category}
+      if(Number.isInteger(details.exit_pid)&&details.exit_pid>0)this._failureReport.exit_pid=details.exit_pid
+      if(this.rescueEnv.y08_candidate)this._failureReport.surface_observation=this._surfaceObservation
       this._nativeImage = false
       this.setBackPolicy(true)
       this.setNativeEditorPolicy(false)
@@ -1023,6 +1053,7 @@ export default {
 .failure-panel { position: absolute; left: 0px; top: 0px; width: 100%; height: 100%; }
 .rescue-reader { width: 100%; height: 100%; }
 .rescue-content { width: 100%; }
+.field-surface { position: absolute; left: 0; top: 0; width: 2px; height: 2px; }
 .rescue-actions { flex-direction: row; flex-wrap: wrap; }
 .rescue-control { justify-content: center; align-items: center; }
 .rescue-release { }

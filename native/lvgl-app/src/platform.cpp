@@ -124,6 +124,7 @@ void Display::flush(lv_display_t *d, const lv_area_t *, uint8_t *) {
     try {retryPresent();}
     catch(const camera::DisplayUnavailable &) {available_=false;pending_=true;retryPresentAt_=monotonicUs()+100000;}
     catch(const std::exception &e) {
+      if(surface_)std::fprintf(stderr,"DISPLAY_PROBE %s\n",displayInformationJson(surface_->information()).dump().c_str());
       error_=e.what();shown_=false;pending_=false;
       try{surface_->hide();}catch(...){}
     }

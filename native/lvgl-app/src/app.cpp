@@ -1,5 +1,6 @@
 #include "attachment_layout.hpp"
 #include "app.hpp"
+#include "../../rescue/FieldEvent.hpp"
 #include "back_geometry.hpp"
 #include "surface_motion.hpp"
 #include "refresh_settings.hpp"
@@ -1031,6 +1032,9 @@ void App::show(const std::string &view) {
 }
 void App::error(const std::string &m) {
   diagnosticRecord("ui", "error");
+#ifdef PENCHAT_CVI_PLATFORM
+  bridge_.send("field.error",{{"operation","ui_error"}});
+#endif
   notice_ = m;
   if (status_)
     lv_label_set_text(status_, m.c_str());
@@ -3483,6 +3487,10 @@ void App::routeTouch(const Json &m) {
     input_.touch(x, y, pressed);
 }
 void App::handle(const Json &m) {
+#ifdef PENCHAT_CVI_PLATFORM
+  const auto fieldFailure=fieldError(m.value("type",std::string()),m);
+  if(!fieldFailure.is_null())bridge_.send("field.error",fieldFailure);
+#endif
   auto type = m.value("type", std::string());
 #ifndef PENCHAT_NATIVE_DEVICE
   if(type=="update.test" && std::getenv("PENCHAT_TEST_UPDATE_CONFIG")){updater_->request(m.value("operation",std::string()),m.value("args",Json::object()));return;}
@@ -3764,6 +3772,9 @@ void App::tick() {
   const bool officialReader=officialReaderInput();
   if(!officialReader){if(officialPopupContact_)input_.interrupt();officialPopupContact_=false;officialComposerHit_.clear();officialContactIds_.clear();stopOfficialReaderGlide();officialReaderDown_=officialReaderCaptured_=officialReaderDragging_=false;officialReaderPending_=0;}
   auto touches=touchInput_.poll((visible_ && !keyboard_ && touchLeaseActive_)||officialReader, reservedTop);
+  if(touchInput_.active()&&!touchReadyReported_){
+    touchReadyReported_=true;bridge_.send("touch.opened");
+  }
   for(const auto &touch:touches){
     if(!officialReaderInput()&&(!visible_ || keyboard_ || !inputFocused_ || !inputFocus_.allowed(ticks()))) { updateInputFocus();touchInput_.close();break; }
     handle(touch);
@@ -3782,6 +3793,10 @@ void App::tick() {
   }
   imageReturnTick();
   for (const auto &saved : db_.saveEvents()) {
+#ifdef PENCHAT_CVI_PLATFORM
+    const auto fault=fieldError(saved.type,saved.data);
+    if(!fault.is_null())bridge_.send("field.error",fault);
+#endif
     if(saved.type=="draft_error"){notice_="草稿未保存，请检查存储空间";continue;}
     if(saved.data.value("key",std::string())=="ocr_multiline"){ocrModeSaved(saved);continue;}
     if(saved.data.value("key",std::string())=="prefer_official_keyboard"||saved.data.value("key",std::string())=="quick_official_keyboard"){officialKeyboardPreferenceSaved(saved);continue;}
@@ -3839,6 +3854,10 @@ void App::tick() {
     feedbackDirty_ = false; build();
   }
   for (auto &e : events_.drain()) {
+#ifdef PENCHAT_CVI_PLATFORM
+    const auto fault=fieldError(e.type,e.data);
+    if(!fault.is_null())bridge_.send("field.error",fault);
+#endif
     if((e.type=="photo"||e.type=="camera_started"||e.type=="camera_error"||e.type=="camera_sensor"||e.type=="camera_orientation")&&e.data.value("generation",uint64_t(0))!=camera_.generation()) {
       if(e.type=="photo")unlink(e.data.value("path",std::string()).c_str());
       continue;

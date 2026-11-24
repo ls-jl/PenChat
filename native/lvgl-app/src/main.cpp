@@ -263,11 +263,11 @@ int main(int argc, char **argv) {
     persistExit("shutdown_complete");
     return 0;
   } catch (const std::exception &e) {
+    if(dynamic_cast<const NativeTouchOpenError *>(&e))startupFailure = "touch_open";
     try {if(!data.empty())atomicText(join(data,"native-exit.json"),Json({{"pid",getpid()},
-      {"reason",enteredLoop?"runtime_error":"startup_error"},{"phase","exception"},{"time_ms",nowMs()}}).dump());}catch(...){}
+      {"reason",enteredLoop?"runtime_error":"startup_error"},{"phase","exception"},{"startup_failure",startupFailure},{"startup_stage",completedStage},{"time_ms",nowMs()}}).dump());}catch(...){}
     diagnosticRecord("lifecycle", enteredLoop?"runtime_error":"startup_error"); flushDiagnostics();
     std::cerr << "penchat-lvgl: " << e.what() << std::endl;
-    if(dynamic_cast<const NativeTouchOpenError *>(&e))startupFailure = "touch_open";
     Json failure={{"error",e.what()},{"startup_stage",completedStage},{"startup_failure",startupFailure}};
     if(const auto display=dynamic_cast<const camera::DisplayInitializationError *>(&e)) {
       failure["display"]=displayInformationJson(display->info);

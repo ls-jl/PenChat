@@ -1291,3 +1291,16 @@ test('background restoration resumes polling and a failed apply returns its fail
  f.native.poll=()=>[{type:'ready',generation:f.page._generation}];f.page.poll()
  assert.equal(f.calls.filter(c=>c[0]==='send'&&c[1].type==='backup.return').length,1);f.page.dispose()
 })
+
+test('Y08 checks only its own surface and reports an enum, never its handle', async () => {
+  const {page,context}=fixture()
+  context.setTimeout=callback=>callback()
+  page._generation=41
+  page.$refs={fieldSurface:{getSurface:()=>12345}}
+  assert.equal(await page.observeFieldSurface(41),'handle_available')
+  page.$refs={fieldSurface:{}}
+  assert.equal(await page.observeFieldSurface(41),'getter_missing')
+  page.$refs={fieldSurface:{getSurface:()=>0}}
+  assert.equal(await page.observeFieldSurface(41),'handle_unavailable')
+  assert.equal(await page.observeFieldSurface(42),'detached')
+})

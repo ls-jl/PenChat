@@ -90,13 +90,13 @@ void NativeTouch::close() {
 void NativeTouch::resync(bool wait) {
   input_absinfo slot{};
   if (ioctl(fd_, EVIOCGABS(ABS_MT_SLOT), &slot) < 0 || slot.maximum < 0 || slot.maximum >= 32)
-    throw std::runtime_error("无法同步原生触摸设备");
+    throw NativeTouchOpenError("无法同步原生触摸设备");
   std::vector<TouchFrames::Slot> slots(slot.maximum + 1);
   std::vector<int> values(slots.size() + 1);
   for (int code : {ABS_MT_TRACKING_ID, ABS_MT_POSITION_X, ABS_MT_POSITION_Y}) {
     values[0] = code;
     if (ioctl(fd_, EVIOCGMTSLOTS(values.size() * sizeof(int)), values.data()) < 0)
-      throw std::runtime_error("无法读取原生触摸槽状态");
+      throw NativeTouchOpenError("无法读取原生触摸槽状态");
     for (size_t i = 0; i < slots.size(); ++i) {
       if (code == ABS_MT_TRACKING_ID) slots[i].id = values[i + 1];
       else if (code == ABS_MT_POSITION_X) slots[i].x = values[i + 1];
@@ -106,11 +106,13 @@ void NativeTouch::resync(bool wait) {
   frames_.reset(slots, slot.value, wait);
 }
 void NativeTouch::open() {
+  int opened=0,denied=0;
   for (int i = 0; i < 32; ++i) {
     char path[64];
     snprintf(path, sizeof(path), "/dev/input/event%d", i);
     const int candidate = ::open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-    if (candidate < 0) continue;
+    if (candidate < 0) {if(errno==EACCES||errno==EPERM)++denied;continue;}
+    ++opened;
     unsigned long props[2] = {};
     input_absinfo slot{}, x{}, y{}, id{};
     const bool direct = ioctl(candidate, EVIOCGPROP(sizeof(props)), props) >= 0 && (props[0] & (1UL << INPUT_PROP_DIRECT));
@@ -120,10 +122,12 @@ void NativeTouch::open() {
       fd_ = candidate;
       device_ = path;
       resync(false);
+      if(!firstOpen_){firstOpen_=true;std::fprintf(stderr,"TOUCH_READY\n");}
       return;
     }
     ::close(candidate);
   }
+  std::fprintf(stderr,"TOUCH_OPEN opened=%d denied=%d\n",opened,denied);
   throw NativeTouchOpenError("无法打开原生触摸设备，请检查设备连接或权限");
 }
 std::vector<Json> NativeTouch::poll(bool foreground, int reservedTop) {

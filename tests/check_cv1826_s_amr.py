@@ -44,7 +44,13 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
             assert struct.unpack_from('<I', data, 36)[0] & 0x400, 'Not hard-float: ' + n
             check_native_payload(data,n)
             count += 1
-    assert count == (7 if ui_only else 11), ('Unexpected native payload count', count)
+    descriptor=json.loads(archive.read('assets/rescue/payload.json'))
+    helper='assets/rescue/penchat-field-upload'
+    assert (helper in names)==descriptor.get('independent_reporter',False)
+    if helper in names:
+        assert descriptor['extended_startup_diagnostics'] and descriptor['test_run']
+        assert hashlib.sha256(archive.read(helper)).hexdigest()==descriptor['reporter_sha256']
+    assert count == (7 if ui_only else 11) + int(helper in names), ('Unexpected native payload count', count)
     if not ui_only:
         model = archive.read('assets/scanner/pintu_rgb32_int8.cvimodel')
         lock = json.loads((ROOT / 'native/scanner/cvi-dependencies.lock.json').read_text())
