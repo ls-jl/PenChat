@@ -208,6 +208,21 @@ class Tests(unittest.TestCase):
   detail=Server.posts[-1][0]['startup_diagnostics']
   self.assertEqual(detail['runtime_load_step'],'runtime_integrity')
   self.assertEqual(detail['native_startup'],[])
+ def test_tagged_rk_hardware_failure_uploads_device_tree_without_stale_exit(self):
+  self.probe.close()
+  tree=dict(source='none',family='unknown',proc=dict(model=dict(status='open_failed',errno=2)),
+            sysfs=dict(compatible=dict(status='read',values=['vendor,p5'])))
+  fixture=dict(device_tree=tree, payload=dict(platform='rk3562',extended_startup_diagnostics=True,
+                 test_run='01234567-89ab-4def-8012-3456789abcde'))
+  self.probe=Probe(self.root,self.url,startup_fixture=fixture)
+  (self.probe.data/'last-exit.json').write_text('{"pid":5678,"status":139}')
+  (self.probe.data/'lvgl-runtime.log').write_text('NATIVE_STARTUP stage=display elapsed_ms=12\n')
+  self.probe.cmd('report',code='unsupported_hardware')
+  self.probe.wait(lambda s:s['report']['status']=='sent')
+  payload=Server.posts[-1][0]
+  self.assertEqual(payload['startup_diagnostics']['device_tree'],tree)
+  self.assertEqual(payload['startup_diagnostics']['native_startup'],[])
+  self.assertNotIn('pid',payload['rescue'])
  def test_wrong_support_library_cannot_be_forced(self):
   wrong=bytearray(64);wrong[:6]=b'\x7fELF\x01\x01';wrong[18]=40;wrong[37]=4
   _,sha,_=self.release(extra=('assets/scanner/lib/injected.so',wrong));self.listed();self.assertEqual(self.prepared(sha,force=True)['status'],'error')

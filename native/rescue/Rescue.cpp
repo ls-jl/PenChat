@@ -1,4 +1,4 @@
-#include "../platform/identity.hpp"
+#include "../platform/device_tree.hpp"
 #include "FieldUpload.hpp"
 #include "FieldEvent.hpp"
 #include "PanelObservation.hpp"
@@ -334,12 +334,61 @@ int installationFlags(const std::string &version,const std::string &falconSha) {
   if(!verified.count(falconSha))fail("当前 Falcon 固件尚未核验低版本覆盖接口；备份已保留，可选择同版本匹配包");
   return 0x4000;
 }
-Json environment(const std::string &workspace,const std::string &modelPath,const std::string &screenPath) {
+namespace {
+Json treePropertyReport(const platform::TreeProperty &property) {
+  Json report={{"status",property.status}};
+  if(property.error)report["errno"]=property.error;
+  if(!property.present())return report;
+  report["bytes"]=property.value.size();
+  Json values=Json::array();
+  for(std::size_t begin=0;begin<property.value.size() && values.size()<8;) {
+    const auto end=property.value.find('\0',begin);
+    auto value=property.value.substr(begin,end==std::string::npos?end:end-begin);
+    begin=end==std::string::npos?property.value.size():end+1;
+    if(value.empty())continue;
+    if(value.size()>96 || value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ,._+-()")!=std::string::npos) {
+      values.push_back("[redacted]");continue;
+    }
+    // Preserve board names and compatible aliases, stripping ID-like tokens.
+    for(std::size_t p=0;p<value.size();) {
+      if(!std::isalnum(static_cast<unsigned char>(value[p]))){++p;continue;}
+      auto endOfToken=p;
+      unsigned digits=0;
+      while(endOfToken<value.size() && std::isalnum(static_cast<unsigned char>(value[endOfToken]))) {
+        if(std::isdigit(static_cast<unsigned char>(value[endOfToken])))++digits;
+        ++endOfToken;
+      }
+      if(digits>=6) {
+        value.replace(p,endOfToken-p,"[redacted]");
+        p+=10;
+      } else p=endOfToken;
+    }
+    values.push_back(std::move(value));
+  }
+  report["values"]=std::move(values);
+  return report;
+}
+
+Json deviceTreeReport(const platform::DeviceTree &tree) {
+  const auto location=[](const platform::TreeLocation &loc) {
+    return Json{{"model",treePropertyReport(loc.model)},{"compatible",treePropertyReport(loc.compatible)}};
+  };
+  return {{"source",tree.source},{"family",tree.identity.name()},
+          {"proc",location(tree.primary)},{"sysfs",location(tree.alternate)}};
+}
+}
+
+Json environment(const std::string &workspace,const std::string &modelPath,const std::string &screenPath,
+                 const std::string &alternateTree) {
   Json env={{"platform",""},{"abi_bits",sizeof(void*)*8},{"version",PENCHAT_VERSION},{"appid",PENCHAT_APP_ID},{"compatible",false},{"catalog_compatible",false},{"failure","unsupported_hardware"}};
-  std::string model,compatible;
-  try {model=fileText(modelPath,4096);if(modelPath=="/proc/device-tree/model")compatible=fileText("/proc/device-tree/compatible",4096);}catch(...){}
-  auto board=model+compatible;std::transform(board.begin(),board.end(),board.begin(),[](unsigned char c){return char(std::tolower(c));});
-  const auto identity=platform::identify(model,compatible);
+  const std::string fallback=alternateTree.empty() && modelPath=="/proc/device-tree/model" ?
+    "/sys/firmware/devicetree/base" : alternateTree;
+  const auto tree=platform::probeDeviceTree(modelPath,fallback);
+  const auto &raw=std::string(tree.source)=="sysfs"?tree.alternate:tree.primary;
+  auto board=raw.model.value+raw.compatible.value;
+  std::transform(board.begin(),board.end(),board.begin(),[](unsigned char c){return char(std::tolower(c));});
+  const auto &identity=tree.identity;
+  env["device_tree"]=deviceTreeReport(tree);
   const std::string platform=identity.packageTarget();
   env["platform"]=platform;env["hardware_family"]=identity.name();env["soc"]=identity.soc;
 #if defined(__arm__) && defined(__ARM_PCS_VFP)
@@ -674,7 +723,7 @@ struct Service::Impl {
         details.erase("exit_pid");
         const auto stage=details.value("startup_stage",std::string());
         const bool feature=failure.contains("feature");
-        const bool beforeChild = category=="display_source_layout" || feature || category == "runtime_load" || category == "hardware_identity" ||
+        const bool beforeChild = code=="unsupported_hardware" || category=="display_source_layout" || feature || category == "runtime_load" || category == "hardware_identity" ||
           category == "display_firmware" || category == "native_elf" || stage == "runtime_loaded" ||
           stage == "firmware_verified";
         const auto exit = beforeChild ? Json() : readJson(join(data,"last-exit.json"));
@@ -702,7 +751,9 @@ struct Service::Impl {
         if(code=="candidate_ready" && (!extended||!platform::y08DisplayCandidate(details.value("falcon_sha256",std::string()),details.value("host_abi",std::string())))) {
           std::lock_guard<std::mutex> lock(mutex);reportBusy=false;continue;
         }
-        const auto fingerprint=hash(resumed)?resumed:digest(std::string(PENCHAT_VERSION)+env.value("platform",std::string())+buildPayload.dump()+code+(feature?failure["feature"].dump():std::string())+signature.dump()+(details.empty()?std::string():details.dump())+(extended?runtimeLoadStep(failure):std::string()));
+        const auto deviceTree = extended && buildPayload.value("platform",Json())=="rk3562" ?
+          env.value("device_tree",Json()) : Json();
+        const auto fingerprint=hash(resumed)?resumed:digest(std::string(PENCHAT_VERSION)+env.value("platform",std::string())+buildPayload.dump()+code+(feature?failure["feature"].dump():std::string())+signature.dump()+(details.empty()?std::string():details.dump())+(extended?runtimeLoadStep(failure):std::string())+(code=="unsupported_hardware"&&!deviceTree.is_null()?deviceTree.dump():std::string()));
         const auto folder=fieldFolder.empty()?join(root,"reports"):fieldFolder;
         std::unique_ptr<QueueLock> recordLock;
         if(!fieldFolder.empty())recordLock.reset(new QueueLock(join(folder,"queue.lock"),true));
@@ -738,6 +789,7 @@ struct Service::Impl {
           if(extended) {
             payload["description"]=code=="candidate_ready"?"候选显示已提交首帧并打开触控":feature?"功能错误自动诊断":"启动版本回退自动诊断";
             payload["startup_diagnostics"]=extendedStartup(data,failure,beforeChild);
+            if(deviceTree.is_object())payload["startup_diagnostics"]["device_tree"]=deviceTree;
           }
           if(tagged)payload["rescue"]["test_run"]=buildTest;
           if(recent)payload=record.at("payload");
