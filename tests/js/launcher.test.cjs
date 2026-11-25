@@ -721,7 +721,7 @@ test('official viewport keeps full Falcon geometry while validating native keybo
  f.page.openKeyboard({requestId:'reclip',text:'again',field});assert.equal(f.page.pageStyle.height,'1210px')
  poll(550);assert.equal(f.page.pageStyle.height,'1210px')
  const template=fs.readFileSync('src/launcher/LauncherPage.vue','utf8').split('<script>')[0]
- assert(template.includes('<hole v-if="!errorText && !rescueOpen" class="native-hole" :style="officialInline ? officialHoleStyle : nativeAreaStyle">'))
+ assert(template.includes('<hole v-if="!rescueEnv.y08_candidate && !errorText && !rescueOpen" class="native-hole" :style="officialInline ? officialHoleStyle : nativeAreaStyle">'))
  f.page.dispose()
 })
 
@@ -1292,15 +1292,21 @@ test('background restoration resumes polling and a failed apply returns its fail
  assert.equal(f.calls.filter(c=>c[0]==='send'&&c[1].type==='backup.return').length,1);f.page.dispose()
 })
 
-test('Y08 checks only its own surface and reports an enum, never its handle', async () => {
-  const {page,context}=fixture()
+
+test('Y08 hands the actual component to the bridge and revokes the page lease on hide', async () => {
+  const {page,context,native}=fixture()
+  await page.boot()
   context.setTimeout=callback=>callback()
   page._generation=41
-  page.$refs={fieldSurface:{getSurface:()=>12345}}
-  assert.equal(await page.observeFieldSurface(41),'handle_available')
-  page.$refs={fieldSurface:{}}
-  assert.equal(await page.observeFieldSurface(41),'getter_missing')
-  page.$refs={fieldSurface:{getSurface:()=>0}}
-  assert.equal(await page.observeFieldSurface(41),'handle_unavailable')
-  assert.equal(await page.observeFieldSurface(42),'detached')
+  const element={getSurface:()=>{throw Error('raw handle should never be requested')}}
+  page.$refs={fieldSurface:element};page.rescueEnv={y08_candidate:true}
+  native.bindY08Surface=(view,generation,pattern)=>{
+    assert.equal(view,element);assert.equal(generation,41);assert.equal(pattern,true)
+    return 'bound'
+  }
+  let released=0
+  native.releaseY08Surface=generation=>{assert.equal(generation,41);++released}
+  assert.equal(await page.bindFieldSurface(41),'pattern_submitted')
+  page.hidePage();assert.equal(released,1)
+  assert.equal(await page.bindFieldSurface(42),'detached')
 })

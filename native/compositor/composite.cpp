@@ -31,8 +31,17 @@ void Composite::start(const Slot& slot, int width, int height, const std::string
   start(slot, width, height, [&](int socket, int shared) { return spawnClient(executable, socket, shared); }, seconds, true);
 }
 void Composite::start(const Slot& slot, int width, int height, const std::function<pid_t(int,int)>& spawn, unsigned seconds, bool ownChild) {
+  startSession(slot,width,height,spawn,seconds,ownChild,{});
+}
+void Composite::startDirect(int width, int height, const std::function<pid_t(int,int)>& spawn, DirectPresent present) {
+  if (!present) throw std::runtime_error("Missing direct display consumer");
+  startSession({},width,height,spawn,0,false,std::move(present));
+}
+void Composite::startSession(const Slot& slot, int width, int height, const std::function<pid_t(int,int)>& spawn,
+                             unsigned seconds, bool ownChild, DirectPresent present) {
   stop();
-  if (seconds > 30 || !slot.address || !slot.original || !spawn) throw std::runtime_error("Invalid composite session");
+  direct_ = std::move(present);
+  if (seconds > 30 || (!direct_ && (!slot.address || !slot.original)) || !spawn) throw std::runtime_error("Invalid composite session");
   ownChild_ = ownChild; nativeVisible_ = true;
   geometry_ = Geometry::make(width, height, sysconf(_SC_PAGESIZE));
   slot_ = slot; original_ = reinterpret_cast<Present>(slot.original);
@@ -50,7 +59,7 @@ void Composite::start(const Slot& slot, int width, int height, const std::functi
     map = mmap(nullptr, 2 * geometry_.slotBytes, PROT_READ, MAP_SHARED, shared_, 2 * geometry_.slotBytes);
     if (map == MAP_FAILED) throw std::runtime_error("Cannot map output slots");
     outputs_ = static_cast<std::uint8_t*>(map);
-    pending_.resize(geometry_.bytes);
+    if (!direct_) pending_.resize(geometry_.bytes);
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair))
       throw std::runtime_error("Cannot create compositor channel");
@@ -59,16 +68,19 @@ void Composite::start(const Slot& slot, int width, int height, const std::functi
     catch (...) { close(pair[1]); throw; }
     close(pair[1]);
     Packet hello;
-    hello.value = width; hello.aux = height; hello.value2 = geometry_.slotBytes;
+    hello.value = width; hello.aux = height; hello.value2 = geometry_.slotBytes; hello.value3 = direct_ ? 1 : 0;
     if (!sendPacket(socket_, hello)) throw std::runtime_error("Cannot configure compositor");
     pollfd p{socket_, POLLIN, 0};
     Packet ready;
     if (poll(&p, 1, 3000) <= 0 || receivePacket(socket_, ready) != 1 || ready.type != Wire::Hello ||
         ready.value != unsigned(width) || ready.aux != unsigned(height))
       throw std::runtime_error("Native compositor did not become ready");
-    mode_ = Mode::Waiting; passthrough_ = false; restored_ = false;
-    std::string error;
-    if (!slot_.replace(slot.original, reinterpret_cast<std::uintptr_t>(&relay), error)) throw std::runtime_error(error);
+    mode_ = Mode::Waiting; passthrough_ = false;
+    if (!direct_) {
+      restored_ = false;
+      std::string error;
+      if (!slot_.replace(slot.original, reinterpret_cast<std::uintptr_t>(&relay), error)) throw std::runtime_error(error);
+    }
     worker_ = std::thread([this] { loop(); });
   } catch (...) {
     mode_ = Mode::Draining; restore();
@@ -145,6 +157,7 @@ void Composite::relay(void* source, const Rect& dirty, int width, int height) {
   self.submit(source, dirty, width, height);
 }
 void Composite::postLatestSystem() {
+  if (direct_) return;
   std::lock_guard<std::mutex> output(outputMutex_);
   if (passthrough_.load()) return;
   std::lock_guard<std::mutex> systemLock(systemMutex_);
@@ -193,14 +206,18 @@ void Composite::loop() {
             if (freshFocus() && !quit_ && packet.epoch == epoch_.load()) {
               const auto begin = Clock::now();
               const Rect all{0, 0, int(geometry_.width), int(geometry_.height)};
-              original_.load()(const_cast<std::uint8_t*>(outputs_ + packet.index * geometry_.slotBytes),
-                               all, geometry_.width, geometry_.height);
-              if (!quit_ && mode_ != Mode::Draining) mode_ = Mode::Active;
-              passthrough_ = false; ++outputFrames_;
-              taps_ = packet.aux; nativeFrames_ = packet.value2;
-              std::lock_guard<std::mutex> stats(statsMutex_);
-              blendTimes_[frameCount_ % blendTimes_.size()] = packet.value / 1000.0;
-              presentTimes_[frameCount_ % presentTimes_.size()] = milliseconds(begin); ++frameCount_;
+              const auto *pixels = outputs_ + packet.index * geometry_.slotBytes;
+              bool submitted = true;
+              if (direct_) submitted = direct_(pixels, geometry_.width, geometry_.height);
+              else original_.load()(const_cast<std::uint8_t*>(pixels), all, geometry_.width, geometry_.height);
+              if (submitted) {
+                if (!quit_ && mode_ != Mode::Draining) mode_ = Mode::Active;
+                passthrough_ = false; ++outputFrames_;
+                taps_ = packet.aux; nativeFrames_ = packet.value2;
+                std::lock_guard<std::mutex> stats(statsMutex_);
+                blendTimes_[frameCount_ % blendTimes_.size()] = packet.value / 1000.0;
+                presentTimes_[frameCount_ % presentTimes_.size()] = milliseconds(begin); ++frameCount_;
+              }
             }
           }
           packet.type = Wire::ReleaseOutput;
@@ -247,6 +264,7 @@ void Composite::stop() {
   while (callbacks_.load(std::memory_order_seq_cst)) usleep(1000);
   if (socket_ >= 0 || shared_ >= 0) releaseResources();
   mode_ = Mode::Detached;
+  direct_ = {};
 }
 CompositeStats Composite::stats() {
   std::lock_guard<std::mutex> stats(statsMutex_);

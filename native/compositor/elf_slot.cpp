@@ -175,6 +175,7 @@ Slot locate(const char* module,const char* symbol,const char* expectedHash) {
   if(expectedHash&&imageHash(image.path)!=expectedHash)throw std::runtime_error("Target image SHA256 mismatch; no hook installed");
   return resolveSlot(image,symbol);
 }
+std::string falconImageHash() { return imageHash(locateModule("libfalcon.so").path); }
 Slot locateCviDisplay() {
   const auto image=locateModule("libfalcon.so");
   const auto digest=imageHash(image.path);

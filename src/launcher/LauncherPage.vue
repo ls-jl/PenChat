@@ -1,13 +1,13 @@
 <template>
   <div class="native-page" :style="pageStyle">
-    <hole v-if="!errorText && !rescueOpen" class="native-hole" :style="officialInline ? officialHoleStyle : nativeAreaStyle"></hole>
-    <surface v-if="rescueEnv.y08_candidate && !errorText && !rescueOpen" ref="fieldSurface" class="field-surface"></surface>
+    <hole v-if="!rescueEnv.y08_candidate && !errorText && !rescueOpen" class="native-hole" :style="officialInline ? officialHoleStyle : nativeAreaStyle"></hole>
+    <surface v-if="rescueEnv.y08_candidate && !errorText && !rescueOpen" ref="fieldSurface" class="field-surface" :style="nativeAreaStyle"></surface>
     <div v-if="officialInline" class="official-backing" :style="officialBackingStyle"></div>
     <div v-if="officialInline" class="official-editor" :style="appearanceStyles.officialPanel">
       <input v-if="officialSingleLine" :key="officialControlKey" ref="officialInput" class="official-input" :style="officialInputStyle" :type="officialSensitive ? 'password' : 'text'" :value="officialInitialText" :inputType="officialInputType" :maxlength="officialLimit" :autofocus="true" :softInputEnable="true" :showCursor="false" cursorColor="transparent" @input="officialInputHandlers.input" @confirm="officialInputHandlers.confirm" />
       <textarea v-else :key="officialControlKey" ref="officialInput" class="official-input" :style="officialInputStyle" :value="officialInitialText" :inputType="officialInputType" :maxlength="officialLimit" :autofocus="true" :softInputEnable="true" :showCursor="false" cursorColor="transparent" @input="officialInputHandlers.input" @confirm="officialInputHandlers.confirm" />
     </div>
-    <div v-if="!nativeReady && !errorText && !rescueOpen" class="startup-panel" :style="appearanceStyles.panel">
+    <div v-if="!nativeReady && !y08Pattern && !errorText && !rescueOpen" class="startup-panel" :style="appearanceStyles.panel">
       <text class="startup-title" :style="appearanceStyles.title">{{ appName }}</text>
       <text class="startup-text" :style="appearanceStyles.hint">{{ startupText }}</text>
     </div>
@@ -103,7 +103,7 @@ function resolvedAppearance(c, m) {
   }
 }
 export default {
-  data() { return { rescueOpen: false, rescueFromUpdate: false, rescueForeground: true, rescueEnv: {}, rescueState: { status: 'idle', releases: [], report: {} }, rescueSelected: null, rescueDialog: '', rescueMessage: '', appName: appConfig.name, errorText: '', running: false, visible: true, keyboardOpen: false, nativeReady: false, startupText: '正在打开…', nativeAreaStyle: {}, pageStyle: {}, appearanceStyles: resolvedAppearance(startupColors, startupDesign), appearanceColors: startupColors, officialControlKey: '', officialInputHandlers: {}, officialInline: false, officialHoleStyle: {}, officialBackingStyle: {}, officialInitialText: '', officialSingleLine: false, officialSensitive: false, officialInputType: 'ZhCNPreferred', officialLimit: 4096, officialInputStyle: {} } },
+  data() { return { y08Pattern: false, rescueOpen: false, rescueFromUpdate: false, rescueForeground: true, rescueEnv: {}, rescueState: { status: 'idle', releases: [], report: {} }, rescueSelected: null, rescueDialog: '', rescueMessage: '', appName: appConfig.name, errorText: '', running: false, visible: true, keyboardOpen: false, nativeReady: false, startupText: '正在打开…', nativeAreaStyle: {}, pageStyle: {}, appearanceStyles: resolvedAppearance(startupColors, startupDesign), appearanceColors: startupColors, officialControlKey: '', officialInputHandlers: {}, officialInline: false, officialHoleStyle: {}, officialBackingStyle: {}, officialInitialText: '', officialSingleLine: false, officialSensitive: false, officialInputType: 'ZhCNPreferred', officialLimit: 4096, officialInputStyle: {} } },
   computed: {
     rescueBusy() { return ['queued','listing','downloading','validating','backing_up','ready_to_install','installing'].includes(this.rescueState.status) },
     rescueContentStyle() { return {padding:(this.rescueEnv.rescue_inset||16)+'px',paddingBottom:Math.max(24,this.rescueEnv.rescue_inset||0)+'px'} },
@@ -199,6 +199,7 @@ export default {
     retryRescueReport() { rescue.report(Object.assign({code:'startup'},this._failureReport,{retry:true}));this.watchRescue() },
     hidePage() {
       if (!this.visible) return
+      this.releaseFieldSurface()
       if (this.keyboardOpen && !this.officialInline) this._legacyOfficialHidden = true
       // Some Falcon versions hide our Page before reporting the panel. Yield
       // input immediately; retain the page only with read-only owner evidence.
@@ -209,6 +210,7 @@ export default {
       this.syncWindowFocus(true);this._hidePending=false
     },
     backgroundPage() {
+      this.releaseFieldSurface()
       this._pageHidden = this._overlayHidden = false
       this._panelVisible = false
       this.visible = false
@@ -298,13 +300,18 @@ export default {
         this.rescueEnv=rescue.bootstrap()
         if(this.rescueEnv.screen)this.applyNativeScreen(this.rescueEnv.screen)
         if(!this.rescueEnv.compatible)throw new Error('当前包与设备不匹配，或主程序不可用。')
-        if(this.rescueEnv.y08_candidate) {
-          this._surfaceObservation=await this.observeFieldSurface(generation)
-          if(this._disposed||this._generation!==generation)return
-        }
         this._startupPhase='module'
         launcher=rescue.loadRuntime()
         this._startupPhase='startup'
+        if(this.rescueEnv.y08_candidate) {
+          this.nativeReady=false
+          this._surfaceObservation=await this.bindFieldSurface(generation)
+          if(this._disposed||this._generation!==generation||this._pageHidden)return
+          if(this._surfaceObservation!=='pattern_submitted') {
+            this.fail('S7 Pro 原生显示区域暂不可用', {startup_failure:'surface_attach',startup_stage:'firmware_verified'})
+            return
+          }
+        }
         this._startupStage='runtime_loaded'
         if (this._disposed) return
         let workspace = String(globalThis.$workspace || '')
@@ -338,6 +345,10 @@ export default {
       if(this._disposed||this._openingRescue||this._generation!==generationSeed)return
       try {
         this.syncWindowFocus()
+        if(this.rescueEnv.y08_candidate && this._y08Released && this.visible && !this._pageHidden && !this._panelVisible && this._windowFocused!==false && !this._screenPowerBlocked) {
+          const ref=this.$refs && this.$refs.fieldSurface
+          if(ref && launcher.bindY08Surface(ref, this._generation, false)==='bound')this._y08Released=false
+        }
         this.syncInputFocus()
         this.checkOfficialKeyboard()
         if(this._restoring&&this._restoreFinished)this.finishBackupRestore(this._restoreFinished)
@@ -350,9 +361,9 @@ export default {
           }
           else if (event.type === 'appearance') this.applyAppearance(event)
           else if (event.type === 'startup') { if(event.display)this._displayInfo=event.display; if(event.startup_stage)this._startupStage=event.startup_stage; this.startupText = ({ display: '正在准备显示…', data: '正在读取数据…', interface: '正在准备页面…', frame: '正在显示页面…' })[event.stage] || '正在打开…' }
-          else if (event.type === 'ready') { this.nativeReady = true; this._startupStage='first_frame_presented'; this.syncWindowFocus(true); this.syncInputFocus(true); clearTimeout(this._readyTimer); this._readyTimer = null; if(this._returnBackupResult){this.send('backup.return',this._returnBackupResult);this._returnBackupResult=null} if(this._returnToUpdate){this._returnToUpdate=false;this.send('update.open')} if (this._pendingUpdateResult) { this.send('update.install.result', this._pendingUpdateResult); this._pendingUpdateResult = null } }
+          else if (event.type === 'ready') { this.nativeReady = true; this.y08Pattern=false; this._startupStage='first_frame_presented'; this.syncWindowFocus(true); this.syncInputFocus(true); clearTimeout(this._readyTimer); this._readyTimer = null; if(this._returnBackupResult){this.send('backup.return',this._returnBackupResult);this._returnBackupResult=null} if(this._returnToUpdate){this._returnToUpdate=false;this.send('update.open')} if (this._pendingUpdateResult) { this.send('update.install.result', this._pendingUpdateResult); this._pendingUpdateResult = null } }
           else if(event.type==='touch.opened' && this.nativeReady && this.rescueEnv.y08_candidate) {
-            try {rescue.report({code:'candidate_ready', startup_stage:'first_frame_presented'})}catch(_){}
+            try {rescue.report({code:'candidate_ready', startup_stage:'first_frame_presented', surface_observation:this._surfaceObservation})}catch(_){}
           }
           else if (event.type === 'field.error' && this.rescueEnv.payload && this.rescueEnv.payload.independent_reporter) {
             try { rescue.report(Object.assign({}, event, {code:'runtime'})) } catch (_) {}
@@ -406,7 +417,9 @@ export default {
       try { active = this.nativeReady && this.visible && !this._disposed && !this.keyboardOpen && !this._pageHidden && !this._screenPowerBlocked && this._windowFocused !== false && am.hasWindowFocus() === true } catch (_) {}
       // A system overlay owns input, but its transparent pixels still reveal
       // the compositor's lower LVGL layer. Background/official input withdraw it.
-      const displayActive = this.nativeReady && this.visible && !this._disposed && !this.keyboardOpen && !this._screenPowerBlocked
+      const y08Display = this.rescueEnv.y08_candidate && !this._y08Released && this._windowFocused !== false
+      const displayReady = this.rescueEnv.y08_candidate ? y08Display : this.nativeReady
+      const displayActive = displayReady && this.visible && !this._disposed && !this.keyboardOpen && !this._screenPowerBlocked
       const now = Date.now()
       const elapsed = now - this._focusAt
       if (!force && active === this._focusSent && displayActive === this._displayFocusSent && elapsed >= 0 && elapsed < 100) return
@@ -452,6 +465,7 @@ export default {
       this._powerAvailable = power.available
       this._screenPowerBlocked = power.available && (power.known !== true || power.awake !== true)
       this._powerSequence = power.sequence
+      if(this._screenPowerBlocked)this.releaseFieldSurface()
     },
     syncWindowFocus(force = false) {
       if (!this.running || !this.visible || this._disposed) return
@@ -937,22 +951,32 @@ export default {
         start()
       } catch (_) { this.cancelOfficialKeyboard('未能打开官方键盘，输入已保留') }
     },
-    async observeFieldSurface(generation) {
-      // Only test the package's own element. Never transport pixels or expose a native handle.
-      let observation = 'element_missing'
-      for (let attempt = 0; attempt < 8; ++attempt) {
+    async bindFieldSurface(generation) {
+      let observation='element_missing'
+      this._y08Released=true
+      for (let attempt=0; attempt<20; ++attempt) {
         await new Promise(resolve => setTimeout(resolve, 32))
-        if (this._disposed || this._generation !== generation) return 'detached'
-        const view = this.$refs && this.$refs.fieldSurface
-        if (!view) continue
-        if (typeof view.getSurface !== 'function') return 'getter_missing'
-        try {
-          const handle = view.getSurface()
-          if (typeof handle === 'number' && Number.isInteger(handle) && handle !== 0) return 'handle_available'
-          observation = 'handle_unavailable'
-        } catch (_) { observation = 'getter_failed' }
+        if(this._disposed || this._generation!==generation || this._pageHidden)return 'detached'
+        const view=this.$refs && this.$refs.fieldSurface
+        if(!view)continue
+        if(typeof launcher.bindY08Surface!=='function')return 'surface_abi'
+        observation=launcher.bindY08Surface(view,generation,true)
+        if(observation==='bound') {
+          this._y08Released=false
+          this.y08Pattern=true
+          await new Promise(resolve => setTimeout(resolve, 350))
+          if(this._disposed||this._generation!==generation||this._pageHidden)return 'detached'
+          return 'pattern_submitted'
+        }
+        if(observation!=='pending')break
       }
-      return observation
+      return observation==='pending'?'surface_not_attached':observation
+    },
+    releaseFieldSurface() {
+      if(!this.rescueEnv.y08_candidate || this._y08Released)return
+      this._y08Released=true
+      this.y08Pattern=false
+      try {launcher.releaseY08Surface(this._generation)}catch(_){}
     },
     fail(message, details = {}) {
       if(this.errorText)return // Retain the first failure until an explicit retry.
@@ -971,6 +995,7 @@ export default {
       this._failureReport = {code:failureCode,startup_stage:completedStage,startup_failure:category}
       if(Number.isInteger(details.exit_pid)&&details.exit_pid>0)this._failureReport.exit_pid=details.exit_pid
       if(this.rescueEnv.y08_candidate)this._failureReport.surface_observation=this._surfaceObservation
+      this.releaseFieldSurface()
       this._nativeImage = false
       this.setBackPolicy(true)
       this.setNativeEditorPolicy(false)
@@ -992,6 +1017,7 @@ export default {
       else this.$page.finish()
     },
     detachPage() {
+      this.releaseFieldSurface()
       clearInterval(this._rescuePoll);this._rescuePoll=null
       if(this._rescueController)this._rescueController.dispose()
       if(this._disposed)return
@@ -1014,6 +1040,7 @@ export default {
       if(this._rescueController)this._rescueController.dispose()
       if (this._disposed && !this._detached) return
       if(this._detached){this.running=true;this._detached=false;}
+      this.releaseFieldSurface()
       this._nativeImage = false
       this.setBackPolicy(true)
       this.setNativeEditorPolicy(false)
@@ -1053,7 +1080,7 @@ export default {
 .failure-panel { position: absolute; left: 0px; top: 0px; width: 100%; height: 100%; }
 .rescue-reader { width: 100%; height: 100%; }
 .rescue-content { width: 100%; }
-.field-surface { position: absolute; left: 0; top: 0; width: 2px; height: 2px; }
+.field-surface { position: absolute; left: 0; top: 0; }
 .rescue-actions { flex-direction: row; flex-wrap: wrap; }
 .rescue-control { justify-content: center; align-items: center; }
 .rescue-release { }

@@ -14,4 +14,5 @@ struct Slot {
 Slot locate(const char* module, const char* symbol, const char* sha256 = nullptr);
 // Resolve a pinned CVI Falcon ABI by the loaded image identity; no hook installed.
 Slot locateCviDisplay();
+std::string falconImageHash();
 }
