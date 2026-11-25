@@ -29,7 +29,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake meson ninja-build pkg-config patch \
-            libsqlite3-dev libssl-dev zlib1g-dev fonts-wqy-zenhei
+            libsqlite3-dev libssl-dev zlib1g-dev fonts-wqy-zenhei librsvg2-bin
       - name: Compile and run targeted checks
         run: |
           bash scripts/build-lvgl.sh host
@@ -58,6 +58,7 @@ jobs:
           install -m 755 build/host/penchat-lvgl build/dev-preview/bundle/penchat-lvgl
           cp assets/fonts/{DejaVuSans.ttf,LICENSE.txt} build/dev-preview/bundle/assets/fonts/
           cp -r assets/pinyin build/dev-preview/bundle/assets/
+          cp -r assets/emoji build/dev-preview/bundle/assets/
           python3 scripts/stage-licenses.py
           cp -r assets/licenses build/dev-preview/bundle/assets/
           git rev-parse HEAD > build/dev-preview/bundle/SOURCE_COMMIT

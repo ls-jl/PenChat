@@ -1,3 +1,4 @@
+#include "emoji.hpp"
 #include "attachment_layout.hpp"
 #include "app.hpp"
 #include "../../rescue/FieldEvent.hpp"
@@ -1174,7 +1175,7 @@ void App::rebuildChatControls() {
         },
         8192, "ZhCNPreferred", {}, true, false, false, true);
   };
-  const auto &preview = draft_;
+  const auto preview = emojiEditorText(draft_);
   composer_ = button(
       chatControls_, preview.empty() ? "询问 " PENCHAT_NAME : preview, entryLeft, c.initialTop,
       composerWidth - entryLeft - geometry.composerEntryRight(gauge), c.control,
@@ -3550,6 +3551,12 @@ void App::handle(const Json &m) {
   }
   if (m.value("generation", bridge_.generation()) != bridge_.generation())
     return;
+  if(type=="voice.capabilities") {
+    voiceAvailable_=m.value("available",false);
+    if(editor_.active&&!keyboard_)editorBuild();
+    return;
+  }
+  if(type=="voice.result") {editorVoiceResult(m);return;}
   if(type=="screen.power") {applyScreenPower(m);return;}
   if(type=="pen.observe.result") {
     if(m.value("requestId",std::string())!=penObserverRequest_)return;

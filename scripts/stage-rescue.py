@@ -28,6 +28,11 @@ shutil.rmtree(stage/'assets/runtime',ignore_errors=True);(stage/'assets/runtime'
 (stage/relative).write_bytes(runtime)
 (stage/'assets/rescue').mkdir(parents=True,exist_ok=True)
 payload={'format':1,'platform':a.target,'abi_bits':64 if a.target=='rk3562' else 32,'runtime':relative,'runtime_sha256':digest}
+if os.environ.get('PENCHAT_VOICE_TRIAL') == '1':
+    if not test_run or os.environ.get('PENCHAT_PUBLIC_DEV_BUILD') == '1':
+        raise ValueError('Voice trials require a private, tagged package')
+    payload['voice_trial'] = True
+shutil.copy2(ROOT/'native/rescue/voice-profiles.json',stage/'assets/rescue/voice-profiles.json')
 if test_run:
     payload['test_run']=test_run
 if extended and a.target=='cv1826-s':

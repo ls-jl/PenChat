@@ -515,6 +515,22 @@ struct Service::Impl {
         if(!fieldFiles(folder).empty())startFieldSender(exe,folder);
       }catch(...){published["reporter_error"]="独立诊断发送器不可用";}
     }
+    const auto voiceProfiles=readJson(join(workspace,"assets/rescue/voice-profiles.json"));
+    const bool voiceTrial=payload.is_object() && payload.value("voice_trial",Json())==true;
+    if((voiceProfiles.is_array()&&!voiceProfiles.empty())||voiceTrial) {
+      auto actual=env.value("falcon_sha256",std::string());
+      if(actual.empty())actual=loadedFalconHash(closing);
+      if(hash(actual)) {
+        env["voice_trial"]=voiceTrial;
+        if(voiceProfiles.is_array())for(const auto &profile:voiceProfiles) {
+          if(profile.is_object() && profile.value("falcon_sha256",Json())==actual &&
+             profile.value("service_version",Json()).is_string()) {
+            env["voice_service_version"]=profile.at("service_version");
+            break;
+          }
+        }
+      }
+    }
     auto old=privateDirectory(root)?readJson(join(root,"install.json")):Json();
     if(old.is_object()&&old.value("operation",Json()).is_string()&&old.value("state",Json()).is_string())published["ticket"]=old;
     const bool spoolSafe=privateDirectory(root)&&privateDirectory(join(root,"reports"));

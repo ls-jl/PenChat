@@ -1,3 +1,4 @@
+#include "emoji.hpp"
 #include "markdown.hpp"
 #include "latex.h"
 #include "core/formula.h"
@@ -438,6 +439,7 @@ struct Piece {
   int style = 0;
   float x = 0, y = 0, width = 0, height = 0, baseline = 0;
   std::shared_ptr<const Bitmap> math;
+  int emoji = -1;
   size_t begin = 0, end = 0;
 };
 struct RichText::Impl {
@@ -852,7 +854,7 @@ RichLayout RichText::layout(const Block &block, int width, int size, bool textHi
     for (const auto &piece : p_->pieces) {
       if (textHits && piece.end > piece.begin)
         result.textHits.push_back({int(piece.x),int(piece.y),std::max(1,int(std::ceil(piece.width))),
-                                  std::max(1,int(std::ceil(piece.height))),piece.begin,piece.end,bool(piece.style & Math)});
+                                  std::max(1,int(std::ceil(piece.height))),piece.begin,piece.end,bool(piece.style & Math) || piece.emoji >= 0});
       if (!piece.target.empty())
         result.links.push_back({int(piece.x), int(piece.y), int(piece.width),
                                 int(piece.height), piece.target});
@@ -935,6 +937,7 @@ RichLayout RichText::layout(const Block &block, int width, int size, bool textHi
     if (glyphs.size() < 256) glyphs.emplace(key, result);
     return result;
   };
+  const int emojiSize=std::min(128,actualSize);
   size_t textOffset = 0;
   auto add = [&](const Run &run, int forceWidth) {
     if ((run.style & DisplayMath) && x > left)
@@ -966,17 +969,19 @@ RichLayout RichText::layout(const Block &block, int width, int size, bool textHi
     p_->select(c, actualSize, run.style | baseStyle);
     const size_t formulaBegin=textOffset,formulaEnd=textOffset+runPlainText(run).size();
     if(run.style&Math)textOffset+=(run.style&DisplayMath)?2:1;
-    for (auto &ch :
-         characters(run.style & Image ? ("[图片] " + run.text) : run.text)) {
+    for (auto &unit : emojiUnits(run.style & Image ? ("[图片] " + run.text) : run.text,
+                                  !(run.style & (Mono | Math | Image)))) {
+      const auto &ch=unit.text;
       const size_t textBegin = textOffset;
       textOffset += ch.size();
       if (ch == "\n") {
         newline();
         continue;
       }
-      const auto cp = codepoint(ch);
+      const auto cp = unit.image>=0?uint32_t(0):codepoint(ch);
       if ((cp >= 0xfe00 && cp <= 0xfe0f) || (cp >= 0xe0100 && cp <= 0xe01ef) || cp == 0x200d || cp == 0x200c || cp == 0x200b) continue;
-      const auto metrics = metricsOf(ch, cp, run.style | baseStyle);
+      const auto metrics = unit.image>=0 ? GlyphMetrics{float(emojiSize),float(emojiSize-2),2.f} :
+        metricsOf(ch, cp, run.style | baseStyle);
       float advance = metrics.advance;
       if (block.kind != "code" && (ch == " " || ch == "\t") &&
           (x == left || x + advance > width - p_->metrics.dp(6))) {
@@ -990,6 +995,7 @@ RichLayout RichText::layout(const Block &block, int width, int size, bool textHi
       p.begin = textBegin; p.end = textOffset;
       if(run.style&Math){p.begin=formulaBegin;p.end=formulaEnd;}
       p.text = ch == "\t" ? " " : ch;
+      p.emoji=unit.image;
       if (ch == "\t")
         advance =
             actualSize * .62 * (4 - int((x - left) / (actualSize * .62)) % 4);
@@ -1094,11 +1100,12 @@ RichLayout RichText::layout(const Block &block, int width, int size, bool textHi
         }
         continue;
       }
-      for (const auto &ch : characters(run.text)) {
+      for (const auto &unit : emojiUnits(run.text,!(run.style & Mono))) {
+        const auto &ch=unit.text;
         if (ch == "\n" || ch == " " || ch == "\t") {
           flush(); add({ch, run.link, run.style}, 0); continue;
         }
-        const auto cp = codepoint(ch);
+        const auto cp = unit.image>=0?uint32_t(0):codepoint(ch);
         const bool word = wordCharacter(cp);
         const bool extending = (cp >= 0x300 && cp <= 0x36f) ||
             (cp >= 0xfe00 && cp <= 0xfe0f) ||
@@ -1112,7 +1119,7 @@ RichLayout RichText::layout(const Block &block, int width, int size, bool textHi
         const bool invisible = (cp >= 0xfe00 && cp <= 0xfe0f) ||
             (cp >= 0xe0100 && cp <= 0xe01ef) || cp == 0x200d ||
             cp == 0x200c || cp == 0x200b;
-        const float advance = invisible ? 0 : metricsOf(ch, cp, run.style | baseStyle).advance;
+        const float advance = unit.image>=0 ? emojiSize : invisible ? 0 : metricsOf(ch, cp, run.style | baseStyle).advance;
         append({ch, run.link, run.style}, advance);
         onlyOpening = open && (wasEmpty || onlyOpening);
         lastWord = word && (!close || cp == 0x2019);
@@ -1133,7 +1140,7 @@ RichLayout RichText::layout(const Block &block, int width, int size, bool textHi
   for (auto &p : p_->pieces) {
     if (textHits && p.end > p.begin)
       layout.textHits.push_back({int(p.x),int(p.y),std::max(1,int(std::ceil(p.width))),
-                                std::max(1,int(std::ceil(p.height))),p.begin,p.end,bool(p.style & Math)});
+                                std::max(1,int(std::ceil(p.height))),p.begin,p.end,bool(p.style & Math) || p.emoji >= 0});
     if (!p.target.empty())
       layout.links.push_back(
           {int(p.x), int(p.y), int(p.width), int(p.height), p.target});
@@ -1225,7 +1232,17 @@ Bitmap RichText::paintPrepared(const Block &block, int width, const RichLayout &
       cairo_surface_destroy(m);
       continue;
     }
-    p_->select(c, actual, p.style, codepoint(p.text));
+    if(p.emoji>=0) {
+      if(const auto image=emojiImage(p.emoji,int(p.width))) {
+        auto surface=cairo_image_surface_create_for_data(const_cast<uint8_t *>(image->pixels.data()),
+            CAIRO_FORMAT_ARGB32,int(p.width),int(p.width),int(p.width)*4);
+        cairo_set_source_surface(c,surface,p.x,p.y);
+        cairo_paint(c);
+        cairo_surface_destroy(surface);
+        continue;
+      }
+    }
+    p_->select(c, actual, p.style, p.emoji>=0?0:codepoint(p.text));
     if (!p.target.empty())
       color(subdued ? theme::palette().reasoningLink : theme::palette().link);
     else

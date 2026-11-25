@@ -3,6 +3,7 @@
 import hashlib, json, pathlib, re, struct, zipfile, subprocess, sys, runpy, tempfile
 from runtime_policy import check_native_payload
 from rescue_payload import check_rescue
+from emoji_payload import check_emoji
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 def current_payload(name,build='rk3562'):
     # Compare with a freshly stripped current build, never a global stale stage.
@@ -15,6 +16,7 @@ APP=json.loads((ROOT/'package.json').read_text())
 path = pathlib.Path(sys.argv[1]) if len(sys.argv)>1 else ROOT / ('dist/'+APP['appid']+'.'+APP['version'].replace('.', '_')+'-rk3562.amr')
 subprocess.run([sys.executable,str(ROOT/'tests/check_licenses.py'),'--amr',str(path)],check=True)
 with zipfile.ZipFile(path) as archive:
+    check_emoji(archive)
     names = archive.namelist()
     assert len(names) == len(set(names)), 'Duplicate package entries'
     manifest = json.loads(archive.read('manifest.json'))

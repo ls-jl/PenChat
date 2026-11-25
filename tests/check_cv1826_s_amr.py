@@ -8,6 +8,7 @@ import sys
 import zipfile
 from runtime_policy import check_native_payload
 from rescue_payload import check_rescue
+from emoji_payload import check_emoji
 
 ROOT = Path(__file__).resolve().parents[1]
 ui_only = '--ui-only' in sys.argv[2:]
@@ -17,6 +18,7 @@ for relative, digest in compositor_lock['adapters'].items():
     assert hashlib.sha256((ROOT / relative).read_bytes()).hexdigest() == digest, relative
 
 with zipfile.ZipFile(sys.argv[1]) as archive:
+    check_emoji(archive)
     names = archive.namelist()
     assert len(names) == len(set(names))
     assert not any(n.lower().endswith(('.sh','.bash','.zsh')) for n in names), 'Shell script in runtime package'

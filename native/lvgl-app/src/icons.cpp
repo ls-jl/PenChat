@@ -137,7 +137,11 @@ void paint(lv_event_t *event) {
     lv_draw_arc(layer, &d);
   };
   const auto &k = icon->name;
-  if (k == "wallet") {
+  if (k == "microphone") {
+    rect(-4,-10,8,13,4);
+    arc(0,180,8,0,0);
+    line(0,8,0,11);line(-4,11,4,11);
+  } else if (k == "wallet") {
     rect(-10,-7,20,16,3);line(-7,-7,-7,-10);line(-7,-10,7,-10);
     rect(2,-2,9,6,2);rect(5,0,2,2,LV_RADIUS_CIRCLE,true);
   } else if (k == "context-summary") {

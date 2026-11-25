@@ -822,7 +822,7 @@ class App {
   const EditorLayout &editorLayout() const;
   const KeyboardDesign &editorDesign() const { editorLayout();return editorDesignCache_; }
   const UiMetrics &editorMetrics() const { editorLayout();return editorMetricsCache_; }
-  mutable std::array<int,13> editorLayoutKey_{};
+  mutable std::array<int,14> editorLayoutKey_{};
   mutable std::unique_ptr<EditorLayout> editorLayoutCache_;
   mutable KeyboardDesign editorDesignCache_;
   mutable UiMetrics editorMetricsCache_;
@@ -848,6 +848,8 @@ class App {
   int64_t officialLayoutAt_=0;
   int officialHeight_=0;
   Json editorLearning_ = Json::array(), editorExact_ = Json::array(), editorPinyinPending_;
+  bool editorEmojiOpen_ = false;
+  size_t editorEmojiGroup_ = 0, editorEmojiPage_ = 0, editorEmojiPageSize_ = 1;
   bool editorLayoutMenu_ = false, editorLayoutHold_ = false, editorPunctuation_ = false;
   bool editorLeasePaused_ = false;
   std::map<std::string, lv_obj_t *> editorLocalActions_;
@@ -941,6 +943,16 @@ class App {
   bool editorCanExpand() const;
   bool editorCandidateRow() const;
   void editorAction(const std::string &action);
+  void editorVoiceAction();
+  void editorVoiceResult(const Json &result);
+  void editorVoiceCancel();
+  bool editorVoiceAvailable() const;
+  bool voiceAvailable_ = false;
+  lv_obj_t *editorVoiceLabel_ = nullptr;
+  std::string editorVoiceId_, editorVoiceState_, editorVoicePreview_;
+  uint64_t editorVoiceRevision_ = 0;
+  size_t editorVoiceAnchor_ = 0, editorVoiceCursor_ = 0;
+  bool editorVoiceAll_ = false;
   void editorFinish(bool confirmed);
   void editorOfficial();
   void editorChanged();

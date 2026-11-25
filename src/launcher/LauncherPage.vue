@@ -70,6 +70,7 @@ import { RescueController } from './rescue'
 import appConfig from '../../package.json'
 import globalModule from 'global'
 import { OcrSession } from './ocr'
+import { VoiceInput, newVoiceProxy } from './voice'
 import { UpdateInstall } from './update'
 import pm from 'pm'
 import am from '$am'
@@ -198,6 +199,7 @@ export default {
     checkRescueInstall() { if(!this.rescueDialog)this.ensureRescueController().check() },
     retryRescueReport() { rescue.report(Object.assign({code:'startup'},this._failureReport,{retry:true}));this.watchRescue() },
     hidePage() {
+      if(this._voice)this._voice.cancel()
       if (!this.visible) return
       if (this.keyboardOpen && !this.officialInline) this._legacyOfficialHidden = true
       // Some Falcon versions hide our Page before reporting the panel. Yield
@@ -253,7 +255,10 @@ export default {
       return launcher.send(Object.assign({ v: 1, type, generation: this._generation, requestId: ++this._requestSequence }, payload || {}))
     },
     runtimeToken() { return { runtimeId: this._runtimeId || 0, ownerGeneration: this._generation || 0 } },
-    stopRuntime(preservePublic = false) { return launcher ? launcher.stop(Object.assign(this.runtimeToken(),{preservePublic})) : Promise.resolve({ok:true}) },
+    stopRuntime(preservePublic = false) {
+      if(this._voice)this._voice.cancel()
+      return launcher ? launcher.stop(Object.assign(this.runtimeToken(),{preservePublic})) : Promise.resolve({ok:true})
+    },
     armReadyTimer() {
       const readyEpoch=(this._readyEpoch||0)+1;this._readyEpoch=readyEpoch
       clearTimeout(this._readyTimer);this._readyTimer=null
@@ -325,6 +330,7 @@ export default {
         try { screenPower = launcher.systemOverlay().power } catch (_) {}
         this.applyScreenPower(screenPower)
         this.send('init', { ocrCapabilities: this.ocrCapabilities(), reattach: !!(started && started.reused), screenPower })
+        if(this.hasVoiceService())this.send('voice.capabilities',{available:true})
         this.send('visibility', { visible: this.visible })
         this.syncInputFocus(true)
         // Arm before polling: Falcon may deliver an already queued ready event
@@ -357,6 +363,9 @@ export default {
           else if (event.type === 'field.error' && this.rescueEnv.payload && this.rescueEnv.payload.independent_reporter) {
             try { rescue.report(Object.assign({}, event, {code:'runtime'})) } catch (_) {}
           }
+          else if (event.type === 'voice.start') this.startVoice(event)
+          else if (event.type === 'voice.finish' && this._voice) this._voice.finish(event.id)
+          else if (event.type === 'voice.cancel' && this._voice) this._voice.cancel(event.id)
           else if (event.type === 'editor.state') this.editorState(event)
           else if (event.type === 'navigation.state') this.navigationState(event)
           else if (event.type === 'keyboard.open') this.openKeyboard(event)
@@ -472,6 +481,7 @@ export default {
         if (panel && panel.supported === true && typeof panel.visible === 'boolean') focused = focused !== false && !panel.visible
       } catch (_) {}
       if (this._screenPowerBlocked) focused = false
+      if (focused === false && this._voice) this._voice.cancel()
       if (this._pageHidden) {
         let top
         try { top = am.getTopApp() } catch (_) {}
@@ -883,6 +893,23 @@ export default {
         this.send('keyboard.result', result)
       }, 0)
     },
+    hasVoiceService() {
+      if(this.rescueEnv.voice_trial===true)return true
+      if(typeof this.rescueEnv.voice_service_version!=='string')return false
+      try {
+        const service=parse(pm.getPackageInfo('8001670668055425'))
+        return service && service.version===this.rescueEnv.voice_service_version
+      } catch (_) { return false }
+    },
+    startVoice(event) {
+      if (!this.hasVoiceService() || this._disposed || !this.visible ||
+          this._pageHidden || this._windowFocused === false || this._screenPowerBlocked || this.keyboardOpen) {
+        this.send('voice.result', { id:event.id, editor:event.editor, state:'unavailable' })
+        return
+      }
+      if (!this._voice) this._voice = new VoiceInput(newVoiceProxy, result => this.send('voice.result', result))
+      this._voice.start(event.id,event.editor)
+    },
     openKeyboard(event) {
       if (this.keyboardOpen || !this.visible || this._windowFocused === false) { this.send('keyboard.result', { requestId: event.requestId, confirmed: false, error: '当前无法打开官方键盘' }); return }
       this.setNativeEditorPolicy(false)
@@ -992,6 +1019,7 @@ export default {
       else this.$page.finish()
     },
     detachPage() {
+      if(this._voice)this._voice.cancel()
       clearInterval(this._rescuePoll);this._rescuePoll=null
       if(this._rescueController)this._rescueController.dispose()
       if(this._disposed)return
@@ -1010,6 +1038,7 @@ export default {
       this._focusListener=null;this._disposed=true;this._detached=true;this.running=false
     },
     dispose() {
+      if(this._voice)this._voice.cancel()
       clearInterval(this._rescuePoll);this._rescuePoll=null
       if(this._rescueController)this._rescueController.dispose()
       if (this._disposed && !this._detached) return

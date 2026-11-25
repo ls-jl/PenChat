@@ -1,4 +1,5 @@
 #include "app.hpp"
+#include "emoji.hpp"
 #include "ui_scale_settings.hpp"
 #include "device_profile.h"
 #include "../../platform/identity.hpp"
@@ -131,6 +132,7 @@ int main(int argc, char **argv) {
       workspace = ".";
     if (fontPath.empty())
       fontPath = "/etc/miniapp/resources/fonts/HarmonyOS_Sans_SC_Regular.ttf";
+    initializeEmoji(join(workspace, "assets/emoji"));
     if (resources.empty())
       resources = join(workspace, "assets/microtex");
     faultRecordFd=open(join(data,"native-fault.txt").c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC|O_NOFOLLOW,0600);
