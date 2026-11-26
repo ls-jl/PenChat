@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Scaled rich-text menus, editor caret dragging and safe magnifier bounds."""
-import pathlib,tempfile,time
+import pathlib,sqlite3,tempfile,time
 import test_lvgl_app as t
 from test_text_selection import fixture,bounds_tap
 from image_gestures import capture
@@ -10,11 +10,13 @@ for scale in (75,125,150):
     for w,h in ((960,266),(640,260),(568,1210)):
         with tempfile.TemporaryDirectory(prefix='penchat-selection-scale-') as folder:
             folder=pathlib.Path(folder);fixture(folder)
+            with sqlite3.connect(folder/'penchat.db') as db:
+                db.execute("INSERT INTO app_settings VALUES('quick_official_keyboard','true',1)")
             a=t.Native(t.ROOT/'build/host/penchat-lvgl',folder,official_adapter=False,
                        screen={'width':w,'height':h},ui_scale_percent=scale)
             try:
                 region=next(r for r in a.diag()['text_selection']['regions'] if r['key']=='a')
-                b=region['parts'][0];a.long_press(b[0]+round(14*scale/100),b[1]+round(12*scale/100),.66)
+                b=region['parts'][0];a.long_press(b[0]+round(14*scale/100),b[1]+round(12*scale/100),.74)
                 t.wait_for(lambda:a.diag()['text_selection']['menu'])
                 menu=a.diag()['text_selection']['menu_bounds']
                 assert 0<=menu[0]<menu[2]<w and 0<=menu[1]<menu[3]<h

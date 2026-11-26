@@ -18,7 +18,7 @@ def run(width,height,code=False):
         try:
             r=next(r for r in ro(app)['regions'] if r['key']=='a');b=r['parts'][0]
             x=b[0]+14;y=b[1]+14
-            app.long_press(x,y,.66);assert ro(app)['selected']
+            app.long_press(x,y,.74);assert ro(app)['selected']
             if code:
                 m=ro(app)['menu_bounds'];app.tap(m[0]+45,m[1]+25)
                 assert len(ro(app)['handles'])==2,ro(app)

@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 """Drive the native globe menu, emoji picker and draft through real LVGL."""
+import http.server
 import os
 from pathlib import Path
+import struct
 import tempfile
+import threading
+import time
+import zlib
 
 from image_gestures import capture
+import test_lvgl_app as transport
 from test_lvgl_app import Native, ROOT, wait_for
 
 OUT = ROOT/'.work/emoji-voice/ui'
@@ -19,6 +25,46 @@ def editor(app):
 def middle(bounds):
     x1,y1,x2,y2=bounds
     return (x1+x2)//2,(y1+y2)//2
+
+
+def emoji_colors(path, bounds):
+    data = path.read_bytes()
+    width,height,depth,kind = struct.unpack('>IIBB',data[16:26])
+    assert (depth,kind) == (8,6)
+    chunks, offset = [], 8
+    while offset<len(data):
+        size = struct.unpack_from('>I',data,offset)[0]
+        if data[offset+4:offset+8] == b'IDAT':
+            chunks.append(data[offset+8:offset+8+size])
+        offset += size+12
+    scan = zlib.decompress(b''.join(chunks))
+    stride = width*4
+    previous = bytearray(stride)
+    yellow = red = 0
+    for y in range(min(height,bounds[3]+1)):
+        offset = y*(stride+1)
+        mode = scan[offset]
+        row = bytearray(scan[offset+1:offset+stride+1])
+        for i in range(stride):
+            left, up = (row[i-4] if i>=4 else 0), previous[i]
+            if mode == 1: predictor = left
+            elif mode == 2: predictor = up
+            elif mode == 3: predictor = (left+up)//2
+            elif mode == 4:
+                diagonal = previous[i-4] if i>=4 else 0
+                guess = left+up-diagonal
+                predictor = min((left,up,diagonal),key=lambda v:abs(v-guess))
+            else:
+                assert not mode
+                predictor = 0
+            row[i] = (row[i]+predictor)&255
+        if y>=bounds[1]:
+            for x in range(max(0,bounds[0]),min(width,bounds[2]+1)):
+                r,g,b = row[x*4:x*4+3]
+                yellow += r>180 and g>110 and b<100
+                red += r>160 and g<105 and b<110
+        previous = row
+    return yellow,red
 
 
 for width,height,scale in [(960,266,100),(640,260,150),(568,1210,150)]:
@@ -47,16 +93,54 @@ for width,height,scale in [(960,266,100),(640,260,150),(568,1210,150)]:
             wait_for(lambda:editor(app)['length']==2)
             assert editor(app)['emoji_panel']
             capture(app,OUT/f'{width}x{height}-emoji-text.png')
+            app.editor_action('delete')
+            wait_for(lambda:editor(app)['length']==1)
+            assert editor(app)['emoji_panel']
+            app.editor_action('emoji-insert:😂')
+            wait_for(lambda:editor(app)['length']==2)
+
+            # Start in the ordinary input field and drag through the picker.
+            x1, y1, x2, y2 = editor(app)['text_bounds']
+            y = round((y1+y2)*height/(2*space['height']))
+            x = round((x2-8)*width/space['width'])
+            app.send('touch',x=x,y=y,pressed=True)
+            time.sleep(.55)
+            app.send('touch',x=-40,y=y,pressed=True)
+            wait_for(lambda:editor(app)['cursor_drag'] and editor(app)['cursor']==0)
+            app.send('touch',x=-40,y=y,pressed=False)
+            assert editor(app)['emoji_panel'] and editor(app)['length']==2
+            app.editor_action('emoji-insert:😀')
+            wait_for(lambda:editor(app)['length']==3 and editor(app)['cursor']==1)
+            app.editor_action('delete')
+            wait_for(lambda:editor(app)['length']==2 and editor(app)['cursor']==0)
             app.editor_action('emoji-close')
             wait_for(lambda:not editor(app)['emoji_panel'])
             assert editor(app)['layout']==initial
-            key=next(k for k in editor(app)['keys'] if k['key']=='delete')
-            app.tap(round(key['x']*space['native_width']/space['width']),
-                    round(key['y']*space['native_height']/space['height']))
-            wait_for(lambda:editor(app)['length']==1)
         finally:
             app.close()
-        print(width,height,scale,'emoji panel, repeated insertion, layout return and delete passed')
+        print(width,height,scale,'emoji panel insert, delete, captured caret drag, and layout return passed')
+
+with http.server.ThreadingHTTPServer(('127.0.0.1',0),transport.Server) as server, tempfile.TemporaryDirectory(dir=OUT) as directory:
+    transport.port = server.server_port
+    transport.REPLY = 'OK'
+    threading.Thread(target=server.serve_forever,daemon=True).start()
+    app = Native(ROOT/'build/host/penchat-lvgl',Path(directory))
+    try:
+        text = '😀 **❤️**'
+        app.edit(text)
+        display = app.diag()
+        app.tap(display['send_center_x2']//2,display['send_center_y2']//2)
+        wait_for(lambda:any(role=='user' and output==text for role,_,output,_ in app.read_messages()))
+        wait_for(lambda:any(role=='assistant' and status=='complete' for role,status,_,_ in app.read_messages()))
+        bubbles = wait_for(lambda:app.diag()['message_interactions']['bubbles'])
+        path = OUT/'sent-emoji.png'
+        capture(app,path)
+        colors = emoji_colors(path,next(iter(bubbles.values())))
+        assert min(colors)>10, colors
+    finally:
+        app.close()
+        server.shutdown()
+    print('Sent emoji render as color glyphs and retain the literal original text')
 
 with tempfile.TemporaryDirectory(dir=OUT) as directory:
     app=Native(ROOT/'build/host/penchat-lvgl',Path(directory),seed_model=False,official_adapter=False)

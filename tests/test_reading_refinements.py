@@ -61,7 +61,9 @@ def image_check(w,h,mode,scale):
 def reading_check(w,h,mode="dark",scale=100):
     with tempfile.TemporaryDirectory(prefix='penchat-read-group-') as folder:
         p=pathlib.Path(folder);fixture(p)
-        with sqlite3.connect(p/'penchat.db') as db:db.execute("INSERT INTO app_settings VALUES('theme_mode',?,1)",(json.dumps(mode),))
+        with sqlite3.connect(p/'penchat.db') as db:
+            db.execute("INSERT INTO app_settings VALUES('theme_mode',?,1)",(json.dumps(mode),))
+            db.execute("INSERT INTO app_settings VALUES('quick_official_keyboard','true',1)")
         a=t.Native(BINARY,p,official_adapter=False,screen={'width':w,'height':h,'direction':0},ui_scale_percent=scale)
         try:
             a.attachment_action('session_info')
@@ -80,7 +82,7 @@ def reading_check(w,h,mode="dark",scale=100):
             region=next(x for x in ro(a)['regions'] if x['key']=='page:session_info')
             visible=[b for b in region['parts'] if b[1]>=40 and b[3]<h]
             b=visible[0];x=b[0]+8;y=(b[1]+b[3])//2
-            press(a,x,y);time.sleep(.66);assert ro(a)['selected'],ro(a);before=ro(a)['end']
+            press(a,x,y);time.sleep(.74);assert ro(a)['selected'],ro(a);before=ro(a)['end']
             target=visible[min(4,len(visible)-1)]
             press(a,target[0]+30,(target[1]+target[3])//2);time.sleep(.08)
             press(a,target[0]+30,(target[1]+target[3])//2,False)
@@ -129,7 +131,7 @@ def source_and_summary_check():
                     region=next(x for x in ro(a)['regions'] if x['key'].startswith('source:'))
                     assert region['length']==len(source);b=region['parts'][0]
                 x=b[0]+12;y=max(8,b[1]+10)
-                press(a,x,y);time.sleep(.66);assert ro(a)['selected']
+                press(a,x,y);time.sleep(.74);assert ro(a)['selected']
                 press(a,x+130,min(240,y+35));press(a,x+130,min(240,y+35),False)
                 time.sleep(.15)
                 capture(a,OUT/f'{view}-before-all.png')

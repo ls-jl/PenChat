@@ -489,17 +489,15 @@ void App::editorBuild() {
   if(editorEmojiOpen_&&!emojiKeyboard().empty()) {
     const auto &catalog=emojiKeyboard();
     const auto &group=catalog.at(editorEmojiGroup_);
-    const int inset=layout.keyInset+editorMetrics().dp(4);
-    const int top=layout.keyTop;
-    const int width=std::max(1,layout.keySpan-2*editorMetrics().dp(4));
-    const int height=std::max(1,layout.height-top-editorMetrics().dp(4));
+    const auto bounds=layout.emojiPanel();
+    const int width=bounds.width,height=bounds.height;
     const int row=std::min(editorMetrics().dp(44),std::max(1,height/2));
     const int columns=std::max(1,width/std::max(1,editorMetrics().dp(44)));
     const int rows=std::max(1,(height-row)/row);
     editorEmojiPageSize_=size_t(columns*rows);
     const auto pages=(group.items.size()+editorEmojiPageSize_-1)/editorEmojiPageSize_;
     editorEmojiPage_=std::min(editorEmojiPage_,pages-1);
-    auto panel=box(editorRoot_,inset,top,width,height,editorDesign().background);
+    auto panel=box(editorRoot_,bounds.x,bounds.y,width,height,editorDesign().background);
     lv_obj_set_scrollable(panel,false);
     lv_obj_set_clickable(panel,true);
     auto item=[&](const std::string &title, int x,int y,int w,const std::string &command) {
@@ -508,14 +506,18 @@ void App::editorBuild() {
       editorLocalActions_[command]=button;
       return button;
     };
-    const int back=std::min(width/4,editorMetrics().dp(56));
-    const int nav=pages>1?back:0;
-    auto close=item("",0,0,back,"emoji-close");
-    attachIcon(close,"back",editorDesign().style(KeyboardRole::Auxiliary).foreground,1.f,editorMetrics());
+    const int buttonWidth=std::min(width/(pages>1?5:3),editorMetrics().dp(56));
+    const int nav=pages>1?buttonWidth:0;
+    const int deleteX=width-buttonWidth;
+    const auto foreground=editorDesign().style(KeyboardRole::Auxiliary).foreground;
+    auto close=item("",0,0,buttonWidth,"emoji-close");
+    attachIcon(close,"back",foreground,1.f,editorMetrics());
+    auto erase=item("",deleteX,0,buttonWidth,"delete");
+    attachIcon(erase,"delete",foreground,1.f,editorMetrics());
     const auto title=group.title+" ›"+(pages>1?"  "+std::to_string(editorEmojiPage_+1)+"/"+std::to_string(pages):"");
-    item(title,back,0,width-back-2*nav,"emoji-group");
-    if(editorEmojiPage_>0)item("‹",width-2*nav,0,nav,"emoji-prev");
-    if(editorEmojiPage_+1<pages)item("›",width-nav,0,nav,"emoji-next");
+    item(title,buttonWidth,0,deleteX-buttonWidth-2*nav,"emoji-group");
+    if(editorEmojiPage_>0)item("‹",deleteX-2*nav,0,nav,"emoji-prev");
+    if(editorEmojiPage_+1<pages)item("›",deleteX-nav,0,nav,"emoji-next");
     const auto begin=editorEmojiPage_*editorEmojiPageSize_;
     const auto end=std::min(group.items.size(),begin+editorEmojiPageSize_);
     const int glyphSize=std::max(1,std::min({editorMetrics().dp(28),row-4,width/columns-4,128}));
@@ -1621,7 +1623,7 @@ void App::editorSyncSelectionMenu() {
   if(!editorRoot_||!editorText_)return;
   const auto layout=editorLayout();
   auto hide=[this]{if(editorSelectionMenu_)lv_obj_set_hidden(editorSelectionMenu_,true);};
-  if(!editorMenu_||editorPointer_||editorEmojiOpen_||editorExpanded_||editorClipboardOpen_||editorLayoutMenu_||editorPunctuation_) {hide();return;}
+  if(!editorMenu_||editorPointer_||editorExpanded_||editorClipboardOpen_||editorLayoutMenu_||editorPunctuation_) {hide();return;}
   const auto area=editorTextArea();
   lv_area_t clip{std::max(0,area.x),std::max(0,area.y),
     std::min(layout.width-1,area.x+area.width-1),std::min(layout.height-1,area.y+area.height-1)};
@@ -1883,7 +1885,10 @@ void App::editorTouch(int x,int y,bool pressed,bool cancelled) {
     const bool popupHit=editorSelectionMenu_&&!lv_obj_is_hidden(editorSelectionMenu_)&&
       x>=selection.x1&&x<=selection.x2&&y>=selection.y1&&y<=selection.y2;
     if(!popupHit&&editorMenu_){editorMenu_=false;editorSyncSelectionMenu();}
-    bool overlay=!editorVoiceId_.empty()||(editorEmojiOpen_&&y>=layout.keyTop)||editorClipboardOpen_||(editorExpanded_&&(!layout.portrait||layout.candidateCover().contains(x,y)))||editorLayoutMenu_||editorPunctuation_||editorToolsOpen_||popupHit;
+    const bool emojiHit=editorEmojiOpen_&&layout.emojiPanel().contains(x,y);
+    const bool overlay=!editorVoiceId_.empty()||editorClipboardOpen_||
+      (editorExpanded_&&(!layout.portrait||layout.candidateCover().contains(x,y)))||
+      editorLayoutMenu_||editorPunctuation_||editorToolsOpen_||popupHit;
     // A flipped start handle can extend its enlarged hit target over an edge
     // toolbar button. Invisible padding yields to actions; the visible blue
     // grip must remain draggable when it extends over that toolbar.
@@ -1896,7 +1901,7 @@ void App::editorTouch(int x,int y,bool pressed,bool cancelled) {
       auto r=editor_.range();int distance=100000;
       for(int i=0;i<2;++i) {
         if(!editorHandles_[i]||lv_obj_is_hidden(editorHandles_[i]))continue;
-        if(controlHit&&!selectionHandleInkContains(editorHandles_[i],x,y))continue;
+        if((controlHit||emojiHit)&&!selectionHandleInkContains(editorHandles_[i],x,y))continue;
         lv_area_t a;lv_obj_get_coords(editorHandles_[i],&a);const auto grip=selectionHandleGrip(editorHandles_[i]);int dx=x-grip.x,dy=y-grip.y;
         if(selectionHandleContains(editorHandles_[i],x,y)&&(dx*dx+dy*dy<distance||(dx*dx+dy*dy==distance&&i&&dx>=0))) {distance=dx*dx+dy*dy;editorHandle_=i;}
       }
@@ -1906,7 +1911,7 @@ void App::editorTouch(int x,int y,bool pressed,bool cancelled) {
         editorHandleOffsetY_=y-int(point.y)+editorDesign().controls.caretOffset+editorTextFont()->line_height/2;
       }
     }
-    editorTextTouch_=editorHandle_>=0||(!overlay&&!controlHit&&editorTextArea().contains(x,y));
+    editorTextTouch_=editorHandle_>=0||(!overlay&&!emojiHit&&!controlHit&&editorTextArea().contains(x,y));
     if(editorTextTouch_) {
       if(!editor_.preedit.empty()&&editor_.raw()) {editorChanged();editorSyncText(true);}
       // Manual reading/selection owns the viewport until text input resumes.

@@ -139,6 +139,10 @@ struct EditorLayout {
   int compactTouchWidth() const { return compact&&!compactFull?int(std::ceil(double(controlMetrics.height)*256/scaleX())):controlMetrics.height; }
   int controlHeight() const { return compact&&!compactFull?int(std::ceil(double(controlMetrics.height)*256/scaleY())):controlMetrics.height; }
   using Popup=KeyboardRect;
+  Popup emojiPanel() const {
+    const auto margin=metrics.dp(4);
+    return {keyInset+margin,keyTop,std::max(1,keySpan-2*margin),std::max(1,height-keyTop-margin)};
+  }
   std::vector<KeyPlacement> placeKeys(const KeyboardKeys &keys) const {
     std::vector<KeyPlacement> result;
     auto row=[&](const KeyRow &r,int y,int h,int left,int right,double equal) {

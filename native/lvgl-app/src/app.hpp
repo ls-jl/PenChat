@@ -715,7 +715,7 @@ class App {
     std::string text, deferred, target, separator="\n";
     size_t begin=0, length=0;
     int width=0, size=21;
-    bool rich=false, slice=false, hasDeferred=false;
+    bool rich=false, slice=false, hasDeferred=false, fixedLabelSource=false;
     RichLayout hits;
     std::vector<Hit> links;
     std::vector<size_t> scalarBytes;
@@ -746,7 +746,7 @@ class App {
   void readRich(lv_obj_t *,lv_obj_t *,const Block &,int,int,const RichLayout &);
   void readGroup(lv_obj_t *,const std::string &);
   void readRefresh(ReadRegion &);
-  void readLabel(lv_obj_t *,const std::string &);
+  void readLabel(lv_obj_t *,const std::string &,bool fixedLabelSource=false);
   void readLinkText(lv_obj_t *,const std::string &,const std::string &);
   void readSlice(lv_obj_t *,const std::string &,size_t);
   lv_obj_t *readableLabel(lv_obj_t *,const std::string &,int,int,int,int=-1,uint32_t=theme::palette().text);

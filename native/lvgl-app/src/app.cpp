@@ -1692,12 +1692,14 @@ void App::renderMessageRows(lv_obj_t *parent,const Json &messages,const std::str
       continue;
     }
     photoGroup = nullptr;
+    const auto id = m["id"].get<std::string>();
+    const bool live = !readOnly && id == assistant_;
+    const std::string content = live ? output_ : stringValue(m, "output_text");
+    const auto userText = user ? emojiEditorText(content) : std::string();
     int contentWidth = user ? width * 3 /4 : width;
-    if (user && stringValue(m, "stored_path").empty() &&
-        stringValue(m, "original_path").empty()) {
+    if (user && !hasImage) {
       lv_point_t measured;
-      const auto text = stringValue(m, "output_text");
-      lv_text_get_size(&measured, text.c_str(), font(readingFontSize()), 0, 0, LV_COORD_MAX,
+      lv_text_get_size(&measured, userText.c_str(), font(readingFontSize()), 0, 0, LV_COORD_MAX,
                        LV_TEXT_FLAG_NONE);
       contentWidth = std::min(contentWidth, std::max(uiMetrics_.dp(48), int(measured.x) + uiMetrics_.dp(24)));
     }
@@ -1714,11 +1716,7 @@ void App::renderMessageRows(lv_obj_t *parent,const Json &messages,const std::str
     lv_obj_set_style_radius(wrap, user ? uiMetrics_.dp(18) : 0, 0);
     if(user&&!readOnly)messageLongPress(wrap,m["id"].get<std::string>());
     const int textWidth = contentWidth - (hasImage ? 0 : (user ? uiMetrics_.dp(24) : uiMetrics_.dp(16)));
-    auto id = m["id"].get<std::string>();
     if(!readOnly && source==session_)scaleMessageRows_[id]=row;
-    const bool live=!readOnly&&id==assistant_;
-    std::string content =
-        live ? output_ : stringValue(m, "output_text");
     auto reason =
         live ? reasoning_ : stringValue(m, "reasoning_text");
     auto metadata =
@@ -1791,8 +1789,8 @@ void App::renderMessageRows(lv_obj_t *parent,const Json &messages,const std::str
     if (!content.empty() || (live && receivingReply_) ||
         !webMetadata(id).value("web_records", Json::array()).empty()) {
       if (user) {
-        if(readOnly)readableLabel(wrap,content,0,0,textWidth,readingFontSize());
-        else label(wrap, content, 0, 0, textWidth, readingFontSize());
+        auto body = label(wrap, userText, 0, 0, textWidth, readingFontSize());
+        if(readOnly)readLabel(body, content, userText != content);
       }
       else {
         auto contentBox =

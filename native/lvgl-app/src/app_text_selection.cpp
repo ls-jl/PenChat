@@ -5,6 +5,8 @@
 #include <limits>
 namespace penchat {
 namespace {
+constexpr int ReadSelectionHoldMs = 680;
+
 bool contains(const lv_area_t &a, int x, int y) {
   return x >= a.x1 && x <= a.x2 && y >= a.y1 && y <= a.y2;
 }
@@ -130,7 +132,7 @@ void App::readRefresh(ReadRegion &region) {
     region.text+=part.text;region.length+=part.length;
   }
 }
-void App::readLabel(lv_obj_t *object, const std::string &text) {
+void App::readLabel(lv_obj_t *object, const std::string &text, bool fixedLabelSource) {
   lv_obj_t *root=object;
   for(auto parent=lv_obj_get_parent(object);parent;parent=lv_obj_get_parent(parent)) {
     const auto existing=readRegions_.find(parent);
@@ -139,6 +141,8 @@ void App::readLabel(lv_obj_t *object, const std::string &text) {
   if(root==object)readBegin(object,"label:"+std::to_string(readSerial_+1));
   auto &region=readRegions_.at(root);
   ReadPart part;part.object=object;part.text=text;part.length=editLength(text);
+  // A transformed label can paint glyph IDs while its selection copies Unicode.
+  part.fixedLabelSource=fixedLabelSource;
   region.parts.push_back(std::move(part));readRefresh(region);
   if(root!=object) {
     struct Owner {App *app;lv_obj_t *root;uint64_t id;};
@@ -407,7 +411,7 @@ void App::readDraw(bool menu) {
     lv_area_t area;
     lv_obj_get_coords(part.object, &area);
     if (!part.rich) {
-      if (lv_label_get_long_mode(part.object)!=LV_LABEL_LONG_MODE_DOTS && part.text != lv_label_get_text(part.object)) {
+      if (!part.fixedLabelSource && lv_label_get_long_mode(part.object)!=LV_LABEL_LONG_MODE_DOTS && part.text != lv_label_get_text(part.object)) {
         part.deferred = lv_label_get_text(part.object);
         part.hasDeferred = true;
         lv_label_set_text(part.object, part.text.c_str());
@@ -529,7 +533,7 @@ void App::readDraw(bool menu) {
   lv_obj_move_foreground(readMenu_);
 }
 bool App::readTouch(int x, int y, bool down, bool cancelled) {
-  readGesture_.holdDelay=600;readGesture_.doubleTapDelay=280;
+  readGesture_.holdDelay=ReadSelectionHoldMs;readGesture_.doubleTapDelay=280;
   const bool began = down && !readDown_;
   readDown_ = down && !cancelled;
   // The floating root navigation button is above the portrait reader. Its
@@ -615,11 +619,14 @@ bool App::readTouch(int x, int y, bool down, bool cancelled) {
           (navigationOpen_ && !modal_ && !inside(region.root, navigation_)))
         continue;
       if(region.grouped&&(region.id!=readActive_||!readSelection_.selected())) {
-        for(auto &part:region.parts)if(!part.rich&&lv_label_get_long_mode(part.object)!=LV_LABEL_LONG_MODE_DOTS)part.text=lv_label_get_text(part.object);
+        for(auto &part:region.parts)
+          if(!part.rich&&!part.fixedLabelSource&&lv_label_get_long_mode(part.object)!=LV_LABEL_LONG_MODE_DOTS)
+            part.text=lv_label_get_text(part.object);
         readRefresh(region);
       }
       if (region.id != readActive_ && region.parts.size() == 1 && !region.parts[0].rich &&
-          !region.parts[0].slice && lv_label_get_long_mode(region.parts[0].object)!=LV_LABEL_LONG_MODE_DOTS) {
+          !region.parts[0].slice && !region.parts[0].fixedLabelSource &&
+          lv_label_get_long_mode(region.parts[0].object)!=LV_LABEL_LONG_MODE_DOTS) {
         region.text = region.parts[0].text = lv_label_get_text(region.parts[0].object);
         region.length = editLength(region.text);region.parts[0].length=region.length;
       }

@@ -171,7 +171,7 @@ std::shared_ptr<const EmojiImage> emojiImage(int index, int size) {
 }
 
 std::string emojiEditorText(const std::string &text) {
-  if(!catalog)return text;
+  if(!catalog||std::none_of(text.begin(),text.end(),[](unsigned char ch){return ch>=128;}))return text;
   std::string out;
   out.reserve(text.size());
   for(const auto &unit:emojiUnits(text,true)) {
