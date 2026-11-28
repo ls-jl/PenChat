@@ -120,8 +120,81 @@ void App::imageGenerationPage() {
   });
 }
 
+void App::imageProgressTick() {
+  auto &controls = imageProgressControls_;
+  if (!controls.card || !controls.segment || !visible_ || !inputFocused_ || view_ != "chat" ||
+      modal_ || navigationOpen_ || attachments_ || imageViewer_ || keyboard_ || editor_.active)
+    return;
+  const auto now = ticks();
+  const auto clip = readClip(controls.root);
+  const bool inReader = clip.x1 <= clip.x2 && clip.y1 <= clip.y2;
+  if (!inReader || screenPower_.blocked(now)) return;
+  auto track = lv_obj_get_parent(controls.segment);
+  if (controls.preview && textures_.count(controls.preview)) {
+    imageProgress_.revealed = true;
+    imageProgress_.phase = "ready";
+    if (lv_obj_is_visible(controls.card)) lv_obj_fade_in(controls.preview, 150, 0);
+    lv_label_set_text(controls.status, "AI 生成图片");
+    lv_obj_set_hidden(track, true);
+    controls.segment = nullptr;
+    return;
+  }
+  if (controls.preview) {
+    const auto error = placeholders_.find(controls.preview);
+    if (error != placeholders_.end() && *lv_label_get_text(error->second)) {
+      imageProgress_.phase = "preview_failed";
+      lv_label_set_text(controls.status, "图片预览读取失败");
+      lv_obj_set_hidden(track, true);
+      controls.segment = nullptr;
+      return;
+    }
+  }
+  const char *stage = imageProgress_.phase == "downloading" ? "正在下载图片" :
+                      imageProgress_.phase == "preparing" ? "正在准备图片" : "正在生成图片";
+  auto caption = std::string(stage) + " · " + std::to_string((now - imageProgress_.started) / 1000) + " 秒";
+  if (caption != controls.caption) {
+    lv_label_set_text(controls.status, caption.c_str());
+    controls.caption = std::move(caption);
+  }
+  if (now - controls.lastMotion >= 66 && lv_obj_is_visible(track)) {
+    const auto trackClip = readClip(track);
+    if (trackClip.x1 > trackClip.x2 || trackClip.y1 > trackClip.y2) return;
+    controls.lastMotion = now;
+    const int period = 1600;
+    const int elapsed = (now - imageProgress_.started) % period;
+    const int travel = std::max(0, int(lv_obj_get_width(track) - lv_obj_get_width(controls.segment)));
+    lv_obj_set_x(controls.segment, travel * std::min(elapsed, period - elapsed) / (period / 2));
+  }
+}
+
+Json App::imageProgressDiagnostic() const {
+  const auto &controls = imageProgressControls_;
+  if (!controls.status) return Json::object();
+  auto bounds=[](lv_obj_t *object) -> Json {
+    if (!object) return nullptr;
+    lv_area_t area;
+    lv_obj_get_coords(object,&area);
+    return {area.x1,area.y1,area.x2,area.y2};
+  };
+  return {{"phase",imageProgress_.phase},{"shape",imageProgress_.shape},
+    {"caption",lv_label_get_text(controls.status)},{"card",bounds(controls.card)},
+    {"status",bounds(controls.status)},{"segment",bounds(controls.segment)}};
+}
+
 bool App::chatToolEvent(const Event &event) {
   const auto &data=event.data;
+  if (event.type == "chat_image_progress") {
+    if (generating_ && data.value("generation", -1) == networkGeneration_ &&
+        data.value("session", std::string()) == session_ &&
+        data.value("message", std::string()) == assistant_) {
+      const auto phase = data.at("phase").get<std::string>();
+      if (imageProgress_.message != assistant_ || phase == "failed" || phase == "cancelled")
+        dirty_ = true;
+      imageProgress_ = {assistant_, phase, data.at("shape").get<std::string>(),
+                        data.at("started").get<int64_t>(), false};
+    }
+    return true;
+  }
   if(event.type=="memory_enable_confirm") {
     if(view_=="chat_memory"&&modal_) {
       lv_obj_delete(modal_);

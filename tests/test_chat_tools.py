@@ -5,6 +5,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import struct
 import tempfile
@@ -37,18 +38,24 @@ class Fixture(http.server.BaseHTTPRequestHandler):
         body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         if self.path.endswith('/images/generations') or self.path.endswith(':generateContent'):
             config.images.append((self.path,body,self.headers.get('Authorization'),self.headers.get('x-goog-api-key')))
+            if config.image_pause:
+                config.image_pause.wait(12)
             if config.image_error:
                 return self.reply({'error':{'message':'private test-only image fixture'}},429)
             if self.path.endswith(':generateContent'):
                 return self.reply({'candidates':[{'finishReason':'STOP','content':{'parts':[
                     {'inlineData':{'mimeType':'image/png','data':ENCODED}}]}}]})
-            return self.reply({'data':[{'b64_json':ENCODED}]})
+            return self.reply({'data':[{'url':config.image_url} if config.image_url else {'b64_json':ENCODED}]})
         config.chat.append(body)
         call=config.calls.pop(0) if config.calls else None
         if config.pause and call is None:
             config.pause.wait(10)
         if config.protocol=='chat':
             message={'role':'assistant','content':'Fixture answer'}
+            if config.echo_image_ref:
+                ref=re.search(r'penchat-image:[\w-]+',json.dumps(body))
+                if ref:
+                    message['content']+=f"\n\n![Echoed image]({ref[0]})"
             finish='stop'
             if call:
                 name,args=call
@@ -113,12 +120,13 @@ def memory(path):
         row=db.execute("select value_json from app_settings where key='chat_memory'").fetchone()
         return json.loads(row[0]) if row else []
 
-def app_for(path,w=960,h=266):
-    return Native(BINARY,path,official_adapter=False,screen={'width':w,'height':h})
+def app_for(path,w=960,h=266,**options):
+    return Native(BINARY,path,official_adapter=False,screen={'width':w,'height':h},**options)
 
 def reset(server,protocol,calls):
     server.chat=[];server.images=[];server.protocol=protocol;server.calls=list(calls)
     server.pause=None;server.image_error=False
+    server.image_pause=None;server.image_url=None;server.echo_image_ref=False
 
 def tools(body,protocol):
     return {((tool.get('function') or tool)['name']) for tool in body.get('tools',[])}
@@ -242,7 +250,7 @@ def test_images(server):
                 send(app)
                 if scenario in ('accept','decline','leave'):
                     state=wait_for(lambda:(d if (d:=app.diag())['image_approval_pending'] else None))
-                    assert not server.images
+                    assert not server.images and not state['image_progress']
                     capture(app,OUT/f'image-{scenario}.png')
                     x,y=center(state['chat_tool_confirmation'])
                     if scenario=='leave':
@@ -266,8 +274,150 @@ def test_images(server):
                     capture(app,OUT/f'image-result-{scenario}.png')
                 else:
                     assert not artifacts(path),scenario
+                    progress=app.diag()['image_progress']
+                    if scenario=='provider_error':
+                        assert progress['phase']=='failed' and progress['card'] is None
+                    else:
+                        assert not progress
             finally:
                 app.close()
+
+def image_download_worker(workspace):
+    worker=workspace/'assets/bin/penchat-web-search'
+    worker.parent.mkdir(parents=True)
+    for asset in (ROOT/'assets').iterdir():
+        if asset.name!='bin':
+            (workspace/'assets'/asset.name).symlink_to(asset)
+    worker.write_text('''#!/usr/bin/env python3
+import json, socket, struct, sys, time
+from pathlib import Path
+
+with socket.socket(fileno=int(sys.argv[1])) as conn, conn.makefile('rb') as requests:
+    while size := requests.read(4):
+        job=json.loads(requests.read(struct.unpack('!I',size)[0]))
+        if job['name']=='hello':
+            result={'component':'fixture','protocol':1}
+        else:
+            assert job['name']=='fetch_generated_image'
+            assert job['arguments']=={'url':'https://example.org/generated.png'}
+            gate=Path(__file__).parents[2]/'allow-download'
+            until=time.monotonic()+10
+            while not gate.exists() and time.monotonic()<until:
+                time.sleep(.02)
+            result={'image':{'data':''' +repr(ENCODED)+ '''}}
+        reply=json.dumps({'request':job['request'],'ok':True,'result':result}).encode()
+        conn.sendall(struct.pack('!I',len(reply))+reply)
+''')
+    worker.chmod(0o700)
+
+def test_image_progress(server):
+    cases=((960,266,'wide','dark',100,'openai'),
+           (640,260,'tall','light',150,'openai'),
+           (568,1210,'square','light',100,'gemini'))
+    for w,h,shape,theme,scale,protocol in cases:
+        with tempfile.TemporaryDirectory(dir=OUT) as directory:
+            path=Path(directory)
+            reset(server,'chat',[('generate_image',{'prompt':'Blue paper plane'})])
+            server.image_pause=threading.Event()
+            server.pause=threading.Event()
+            server.echo_image_ref=True
+            options={}
+            if w==640:
+                workspace=path/'workspace'
+                image_download_worker(workspace)
+                server.image_url='https://example.org/generated.png'
+                options['workspace']=workspace
+            fixture(path,server.server_port,'chat','生成图片',
+                    image_generation={**image_settings(server,protocol,w!=960),'shape':shape},
+                    theme_mode=theme,ui_scale_percent=scale)
+            app=app_for(path,w,h,**options)
+            try:
+                send(app)
+                if w==960:
+                    confirm=wait_for(lambda:app.diag()['chat_tool_confirmation'])
+                    assert not server.images and not app.diag()['image_progress']
+                    app.tap(*center(confirm))
+                def progress(phase):
+                    state=app.diag()['image_progress']
+                    return state if state.get('phase')==phase else None
+                pending=wait_for(lambda:progress('generating'))
+                assert pending['shape']==shape and pending['segment']
+                assert not app.diag()['generation_hint_present']
+                x0,y0,x1,y1=pending['card']
+                card_size=(x1-x0+1,y1-y0+1)
+                ratio={'wide':1.5,'tall':2/3,'square':1}[shape]
+                assert card_size[1]>=64,(w,h,pending)
+                if w==640:
+                    assert card_size[0]>=180  # Keep the short landscape progress strip readable.
+                else:
+                    assert abs(card_size[0]/card_size[1]-ratio)<.025
+                assert 0<=y0<y1<pending['status'][1]<=pending['status'][3]<h,(w,h,pending)
+                running=wait_for(lambda: p if (p:=progress('generating')) and '1 秒' in p['caption'] else None)
+                assert pending['segment']!=running['segment']
+                capture(app,OUT/f'image-progress-{w}.png')
+                anchor=None
+                if w==960:
+                    app.settings_swipe(100)
+                    wait_for(lambda:not app.diag()['reader_interacting'] and not app.diag()['following_latest'])
+                    anchor=app.diag()['scroll_y']
+                if w==568:
+                    app.send('visibility',visible=False)
+                    paused=app.diag()['image_progress']
+                    time.sleep(.25)
+                    assert app.diag()['image_progress']==paused
+                    app.send('visibility',visible=True)
+                server.image_pause.set()
+                if w==640:
+                    assert '正在下载图片' in wait_for(lambda:progress('downloading'))['caption']
+                    (workspace/'allow-download').touch()
+                if anchor is not None:
+                    wait_for(lambda:len(app.diag()['chat_images'])==1)
+                    detached=app.diag()
+                    assert not detached['following_latest'] and detached['scroll_y']==anchor
+                    app.tap(detached['to_bottom_x']+22,detached['to_bottom_y']+22)
+                ready=wait_for(lambda:progress('ready'))
+                u0,v0,u1,v1=ready['card']
+                assert (u1-u0+1,v1-v0+1)==card_size and ready['segment'] is None
+                assert app.diag()['receiving_reply'] and len(app.diag()['chat_images'])==1
+                assert not any(row[0]=='assistant' and row[1]=='complete' for row in app.read_messages())
+                time.sleep(.17)
+                capture(app,OUT/f'image-ready-{w}.png')
+                server.pause.set()
+                row=done(app)
+                assert row[1]=='complete' and row[2].count('penchat-image:')==1
+                assert len(artifacts(path))==1 and len(app.diag()['chat_images'])==1
+                assert open_chat_image(app,h)['frame']==[72,48]
+            finally:
+                server.image_pause.set()
+                server.pause.set()
+                app.close()
+            app=app_for(path,w,h,**options)
+            try:
+                wait_for(lambda:len(app.diag()['chat_images'])==1)
+                assert not app.diag()['image_progress']
+            finally:
+                app.close()
+    with tempfile.TemporaryDirectory(dir=OUT) as directory:
+        path=Path(directory)
+        reset(server,'chat',[('generate_image',{'prompt':'Blue paper plane'})])
+        server.image_pause=threading.Event()
+        fixture(path,server.server_port,'chat','生成图片',image_generation=image_settings(server,'openai',True))
+        app=app_for(path)
+        try:
+            send(app)
+            wait_for(lambda:app.diag()['image_progress'].get('phase')=='generating')
+            send(app)
+            assert done(app)[1]=='cancelled'
+            result=wait_for(lambda: p if (p:=app.diag()['image_progress']).get('phase')=='cancelled' else None)
+            assert result['card'] is None and not artifacts(path)
+            app.open_navigation()
+            before=app.diag()['session']
+            app.tap(*center(app.diag()['navigation_footer']['newchat']['bounds']))
+            wait_for(lambda:app.diag()['session']!=before)
+            assert not app.diag()['image_progress']
+        finally:
+            server.image_pause.set()
+            app.close()
 
 def test_memory(server):
     with tempfile.TemporaryDirectory(dir=OUT) as directory:
@@ -393,6 +543,8 @@ if __name__=='__main__':
             print('Plots through all three chat protocols and UI sizes passed',flush=True)
             test_images(server)
             print('Image request confirmation, no-call paths, two protocols and duplicate guard passed',flush=True)
+            test_image_progress(server)
+            print('Image progress, early preview, download, cancellation and restart passed',flush=True)
             test_memory(server)
             print('Cross-chat memory, pause, provenance, rollback and manual conflict passed',flush=True)
             test_tool_settings(server)

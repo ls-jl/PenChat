@@ -321,6 +321,7 @@ class App {
   std::set<std::string> expandedReasoning_;
   std::map<std::string, bool> reasoningOverrides_;
   std::set<lv_obj_t *> chatPhotos_;
+  std::set<lv_obj_t *> generatedPreviews_;
   lv_obj_t *imageViewer_ = nullptr, *viewerCanvas_ = nullptr, *viewerImage_ = nullptr,
            *viewerStatus_ = nullptr, *viewerClose_ = nullptr;
   std::string viewerKey_;
@@ -640,6 +641,19 @@ class App {
   bool chatToolEvent(const Event &event);
   std::shared_ptr<std::atomic<int>> imageApproval_;
   lv_obj_t *imageApprovalModal_=nullptr,*chatToolConfirmation_=nullptr;
+  struct ImageProgress {
+    std::string message, phase, shape;
+    int64_t started = 0;
+    bool revealed = false;
+  } imageProgress_;
+  struct ImageProgressControls {
+    lv_obj_t *root = nullptr, *card = nullptr, *status = nullptr, *segment = nullptr, *preview = nullptr;
+    std::string caption;
+    int64_t lastMotion = 0;
+  } imageProgressControls_;
+  void imageProgressTick();
+  Json imageProgressDiagnostic() const;
+  std::string renderGeneratedImage(lv_obj_t *parent, int width, const std::string &id, const Json &asset);
 
   void settingsRow(const std::string &id, const std::string &title,
                    const std::string &detail, int x, int y, int width,
@@ -721,7 +735,8 @@ class App {
   void renderMessageRows(lv_obj_t *parent,const Json &messages,const std::string &source,
                          int width,bool readOnly,int lastAssistant,int64_t questionSeq, bool liveOnly=false);
   void richMessage(lv_obj_t *parent, const std::string &text, int width,
-                   bool subdued = false, const std::string &context = "");
+                   bool subdued = false, const std::string &context = "",
+                   const std::string &displayedImage = "");
   void replyContent(lv_obj_t *parent, const std::string &text, int width,
                     const std::string &id, bool live);
   void paintVisible();

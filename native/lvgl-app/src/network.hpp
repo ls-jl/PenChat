@@ -58,6 +58,7 @@ struct ChatToolServices {
   Json memories = Json::array(), image = Json::object();
   std::string userText, userMessage, plotFont;
   std::function<bool(const Json &)> approveImage;
+  std::function<void(const char *, const std::string &, int64_t)> imageProgress;
 };
 void streamChat(const Json &model, Json input, std::atomic<bool> &cancel,
                 Events &events, int generation,

@@ -318,6 +318,7 @@ lv_obj_t *App::imageWidget(lv_obj_t *parent) {
             self->imageRequests_.end());
         self->placeholders_.erase(object);
         self->chatPhotos_.erase(object);
+        self->generatedPreviews_.erase(object);
         auto texture = self->textures_.find(object);
         if (texture != self->textures_.end()) {
           lv_image_cache_drop(&texture->second->descriptor);
@@ -1458,7 +1459,8 @@ void App::newChat(bool inherit) {
   if (!warning.empty()) modal("默认预设已部分应用", warning);
 }
 void App::richMessage(lv_obj_t *parent, const std::string &text, int width,
-                      bool subdued, const std::string &context) {
+                      bool subdued, const std::string &context,
+                      const std::string &displayedImage) {
   readBegin(parent,context);
   // Block margins are collapsed explicitly; the flex container adds no gap.
   lv_obj_set_style_pad_row(parent, 0, 0);
@@ -1524,6 +1526,10 @@ void App::richMessage(lv_obj_t *parent, const std::string &text, int width,
     for (const auto &r : b.runs) {
       if (!(r.style & Image)) {
         part.runs.push_back(r);
+        continue;
+      }
+      if (!displayedImage.empty() && r.link == displayedImage) {
+        split = true;
         continue;
       }
       if (context == "release-note") {
@@ -1595,6 +1601,103 @@ void App::richMessage(lv_obj_t *parent, const std::string &text, int width,
       appendText(b);
   }
 }
+namespace {
+Json generatedReplyImage(const Json &metadata) {
+  const auto images = metadata.find("web_images");
+  if (images == metadata.end() || !images->is_array()) return Json::object();
+  for (const auto &asset : *images) {
+    const auto shape = stringValue(asset, "generated_shape");
+    if (stringValue(asset, "kind") == "generated" &&
+        (shape == "wide" || shape == "tall" || shape == "square") &&
+        !stringValue(asset, "path").empty() && !stringValue(asset, "ref").empty())
+      return asset;
+  }
+  return Json::object();
+}
+}
+std::string App::renderGeneratedImage(lv_obj_t *parent, int width, const std::string &id,
+                                      const Json &asset) {
+  const bool current = view_ == "chat" && imageProgress_.message == id;
+  if (!current && asset.empty()) return {};
+  const auto &palette = theme::palette();
+  const bool failed = asset.empty() && (imageProgress_.phase == "failed" || imageProgress_.phase == "cancelled");
+  const auto *statusFont = font(uiMetrics_.fontSize(UiFont::FormNote));
+  const int statusHeight = statusFont->line_height + uiMetrics_.dp(8);
+  const int trackHeight = uiMetrics_.dp(3);
+  const int gap = uiMetrics_.dp(5);
+  const auto shape = asset.empty() ? imageProgress_.shape : asset.value("generated_shape", std::string());
+  const int horizontal = shape == "wide" ? 3 : shape == "tall" ? 2 : 1;
+  const int vertical = shape == "wide" ? 2 : shape == "tall" ? 3 : 1;
+  const auto geometry = layout();
+  const int safeHeight = screen_.height - geometry.chatReaderTop() - geometry.composerHeight() -
+      geometry.safeBottom() - statusHeight - trackHeight - uiMetrics_.dp(36);
+  const int imageHeight = failed ? 0 : std::max(1, std::min({safeHeight,
+      uiMetrics_.dp(geometry.portrait() ? 440 : 200), width * vertical / horizontal}));
+  const int imageWidth = std::max(1, std::min(width, imageHeight * horizontal / vertical));
+  // A short landscape reader still needs a legible media card and progress
+  // track. Fit narrow artwork at its own ratio inside that wider surface.
+  const int cardWidth = geometry.portrait() ? imageWidth :
+      std::min(width, std::max(imageWidth, uiMetrics_.dp(132)));
+  auto block = box(parent, 0, 0, width,
+      imageHeight + statusHeight + (failed ? 0 : gap + trackHeight), palette.background);
+  lv_obj_set_scrollable(block, false);
+  lv_obj_set_clickable(block, false);
+  const char *caption = failed ? (imageProgress_.phase == "cancelled" ? "已停止生成图片" : "图片生成失败")
+      : asset.empty() ? "正在生成图片" : "AI 生成图片";
+  lv_obj_t *card = nullptr, *segment = nullptr, *preview = nullptr;
+  if (!failed) {
+    card = box(block, 0, 0, cardWidth, imageHeight, palette.sidebar);
+    lv_obj_set_scrollable(card, false);
+    lv_obj_set_clickable(card, false);
+    lv_obj_set_style_radius(card, uiMetrics_.dp(14), 0);
+    lv_obj_set_style_clip_corner(card, true, 0);
+    lv_obj_set_style_border_width(card, uiMetrics_.dp(1), 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(palette.border), 0);
+    const int markSize = std::max(1, std::min({uiMetrics_.dp(56), cardWidth, imageHeight}));
+    auto mark = icon(card, "album", 0, 0, markSize, markSize, {}, palette.sidebar, palette.muted);
+    lv_obj_center(mark);
+    if (current && !imageProgress_.revealed) {
+      auto track = box(block, 0, imageHeight + statusHeight + gap, cardWidth, trackHeight, palette.border);
+      lv_obj_set_scrollable(track, false);
+      lv_obj_set_clickable(track, false);
+      lv_obj_set_style_radius(track, LV_RADIUS_CIRCLE, 0);
+      lv_obj_set_style_clip_corner(track, true, 0);
+      segment = box(track, 0, 0, std::max(1, cardWidth / 4), trackHeight, palette.link);
+      lv_obj_set_scrollable(segment, false);
+      lv_obj_set_clickable(segment, false);
+      lv_obj_set_style_radius(segment, LV_RADIUS_CIRCLE, 0);
+    }
+    if (!asset.empty()) {
+      const auto path = asset.at("path").get<std::string>();
+      preview = imageWidget(card);
+      lv_obj_center(preview);
+      generatedPreviews_.insert(preview);
+      auto error = label(card, "", 0, 0, cardWidth, UiFont::FormHint, palette.muted);
+      lv_obj_set_style_text_align(error, LV_TEXT_ALIGN_CENTER, 0);
+      lv_obj_center(error);
+      placeholders_[preview] = error;
+      const auto key = images_.request(path, imageWidth, imageHeight, true);
+      imageRequests_.push_back({preview, key});
+      lv_obj_set_clickable(card, true);
+      onClick(card, [this, path] { requestImageViewer(path); });
+    }
+  }
+  auto status = label(block, caption, 0, imageHeight + uiMetrics_.dp(4), width,
+                      UiFont::FormNote, failed ? palette.danger : palette.muted);
+  lv_label_set_long_mode(status, LV_LABEL_LONG_MODE_DOTS);
+  lv_obj_set_height(status, statusFont->line_height);
+  if (current) {
+    imageProgressControls_ = {block, card, status, segment, preview, caption, 0};
+    lv_obj_add_event_cb(block, [](lv_event_t *event) {
+      auto app = static_cast<App *>(lv_event_get_user_data(event));
+      auto &controls = app->imageProgressControls_;
+      if (controls.root == lv_event_get_target_obj(event))
+        controls = {};
+    }, LV_EVENT_DELETE, this);
+    if (preview && !imageProgress_.revealed) imageProgress_.phase = "preparing";
+  }
+  return asset.empty() ? std::string() : "penchat-image:" + asset.at("ref").get<std::string>();
+}
 void App::replyContent(lv_obj_t *parent, const std::string &text, int width,
                        const std::string &id, bool live) {
   const auto web = webMetadata(id);
@@ -1651,9 +1754,10 @@ void App::replyContent(lv_obj_t *parent, const std::string &text, int width,
     }, LV_EVENT_DELETE, cleanup);
     webControls_[id] = std::move(control);
   }
+  const auto displayedImage = renderGeneratedImage(parent, width, id, generatedReplyImage(web));
   if (!text.empty()) {
-    richMessage(parent, text, width, false, id);
-  } else if (live && receivingReply_ && !inlineSearch) {
+    richMessage(parent, text, width, false, id, displayedImage);
+  } else if (live && receivingReply_ && !inlineSearch && imageProgress_.message != id && displayedImage.empty()) {
     // A UI-only placeholder: never mix it into Markdown or saved output.
     generationHint_ = label(parent, "正在生成…", 0, 0, width, readingFontSize());
     lv_obj_add_event_cb(generationHint_, [](lv_event_t *e) {
@@ -1797,8 +1901,10 @@ void App::renderMessageRows(lv_obj_t *parent,const Json &messages,const std::str
       image(imgBox, path, 0, 0, textWidth, uiMetrics_.dp(140),
             [this,original] { requestImageViewer(original); }, user, true);
     }
+    const auto web = webMetadata(id);
     if (!content.empty() || (live && receivingReply_) ||
-        !webMetadata(id).value("web_records", Json::array()).empty()) {
+        (!readOnly && imageProgress_.message == id) || !generatedReplyImage(web).empty() ||
+        !web.value("web_records", Json::array()).empty()) {
       if (user) {
         auto body = label(wrap, userText, 0, 0, textWidth, readingFontSize());
         if(readOnly)readLabel(body, content, userText != content);
@@ -2179,6 +2285,10 @@ void App::refreshImages() {
       if (!textures_.count(request.first) ||
           textures_[request.first]->frame != frame)
         texture(request.first, frame);
+      if (generatedPreviews_.count(request.first)) {
+        auto mark = lv_obj_get_child(lv_obj_get_parent(request.first), 0);
+        if (!lv_obj_is_hidden(mark)) lv_obj_set_hidden(mark, true);
+      }
       if (chatPhotos_.count(request.first)) {
         auto holder = lv_obj_get_parent(request.first);
         if (lv_obj_get_width(holder) != frame->width ||
@@ -2836,6 +2946,7 @@ void App::stopNetwork() {
   generating_ = false;
   receivingReply_ = false;
   assistant_.clear();
+  imageProgress_ = {};
   ++networkGeneration_;
 }
 bool App::canSend() {
@@ -2942,6 +3053,7 @@ void App::sendPrepared(Json model, Json input, const std::string &retryId,
   saveVersion_ = 0;
   auto approval=std::make_shared<std::atomic<int>>(0);
   imageApproval_=approval;
+  imageProgress_={};
   network_ = std::thread([this, model = std::move(model), input = std::move(input),
                           session = session_, message = assistant_, generation, approval,
                           services=std::move(services), imageSettings=std::move(imageSettings)]() mutable {
@@ -2978,6 +3090,10 @@ void App::sendPrepared(Json model, Json input, const std::string &retryId,
         int pending=0;
         approval->compare_exchange_strong(pending,-1);
         return !cancel_&&*approval==1;
+      };
+      services.imageProgress=[this,generation,session,message](const char *phase,const std::string &shape,int64_t started) {
+        events_.pushLatest("chat_image_progress",{{"generation",generation},{"session",session},
+          {"message",message},{"phase",phase},{"shape",shape},{"started",started}});
       };
       std::function<Json(const Json &)> compact;
       if (requestModel.value("web_enabled", false)) {
@@ -4346,6 +4462,7 @@ void App::tick() {
   if (persistDirty_ && !saveInFlight_ && ticks() >= persistDue_)
     persistReply("streaming");
   flushChatRender();
+  imageProgressTick();
   syncReplyControls();
   if (view_ == "camera" && cameraAutomatic_ && pendingCameraAngle_>=0 && !cameraCapturing_ && !touchDown_ && visible_) {
     cameraAngle_=pendingCameraAngle_;pendingCameraAngle_=-1;
@@ -4401,7 +4518,7 @@ Json App::diagnostics() const {
                            {"width", r.contentWidth}});
     }
   Json photoBounds = Json::array();
-  for (auto object : chatPhotos_) {
+  auto photoDiagnostic = [&photoBounds](lv_obj_t *object) {
     auto holder = lv_obj_get_parent(object);
     lv_area_t bounds;
     lv_obj_get_coords(holder, &bounds);
@@ -4411,7 +4528,10 @@ Json App::diagnostics() const {
          {"width", lv_obj_get_width(holder)},
          {"height", lv_obj_get_height(holder)},
          {"radius", lv_obj_get_style_radius(holder, LV_PART_MAIN)}});
-  }
+  };
+  for (auto object : chatPhotos_) photoDiagnostic(object);
+  for (auto object : generatedPreviews_)
+    if (textures_.count(object)) photoDiagnostic(object);
   auto model = db_.activeModel();
   auto selected = sessionPreferences_.value("model_id", std::string());
   if (!selected.empty()) {
@@ -4559,6 +4679,7 @@ Json App::diagnostics() const {
       {"scan_released", scanner_.released()},
       {"chat_tool_confirmation",chatToolConfirmation_?bounds(chatToolConfirmation_):Json()},
       {"image_approval_pending",imageApprovalModal_&&modal_==imageApprovalModal_},
+      {"image_progress",imageProgressDiagnostic()},
       {"send_center_x2", send.x1 + send.x2},
       {"send_center_y2", send.y1 + send.y2},
       {"send_diameter", send.x2 - send.x1 + 1},

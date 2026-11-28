@@ -331,6 +331,11 @@ Json publicWebMetadata(const Json &metadata) {
         if(kind=="plot"||kind=="generated")item["kind"]=kind;
         if(kind=="plot"&&entry.contains("plot")&&entry["plot"].is_object()&&entry["plot"].dump().size()<=maximumPlotSpecBytes)
           item["plot"]=entry["plot"];
+        if(kind=="generated") {
+          const auto shape=entry.find("generated_shape");
+          if(shape!=entry.end()&&(*shape=="square"||*shape=="wide"||*shape=="tall"))
+            item["generated_shape"]=*shape;
+        }
         if (entry.contains("asset_id") && entry.at("asset_id").is_string())
           item["asset"] = entry.at("asset_id");
         else if (entry.contains("asset") && entry.at("asset").is_string())
@@ -621,13 +626,30 @@ void streamToolChat(Json model, Json input, std::atomic<bool> &cancel, Events &e
       }
       const auto remaining=apiOptions(model).timeout-int((ticks()-start)/1000);
       if(cancel||remaining<=0)throw std::runtime_error("生图等待已结束");
-      auto result=generateImage(services.image,prompt,cancel,remaining);
-      if(!result.url.empty()) {
-        const auto download=web.call("fetch_generated_image",{{"url",result.url}},cancel,
-          std::max(1,std::min(15,remaining))*1000);
-        result.bytes=decode64(download.at("image").at("data"));
+      const auto shape=services.image.value("shape",std::string("square"));
+      const auto imageStarted=ticks();
+      auto progress=[&](const char *stage) {
+        if(services.imageProgress)services.imageProgress(stage,shape,imageStarted);
+      };
+      progress("generating");
+      try {
+        auto result=generateImage(services.image,prompt,cancel,remaining);
+        if(!result.url.empty()) {
+          progress("downloading");
+          const auto download=web.call("fetch_generated_image",{{"url",result.url}},cancel,
+            std::max(1,std::min(15,remaining))*1000);
+          progress("preparing");
+          result.bytes=decode64(download.at("image").at("data"));
+        } else {
+          progress("preparing");
+        }
+        auto picture=addPicture(result.bytes,"generated","AI 生成图片");
+        localImages.back()["generated_shape"]=shape;
+        return picture;
+      } catch (...) {
+        progress(cancel?"cancelled":"failed");
+        throw;
       }
-      return addPicture(result.bytes,"generated","AI 生成图片");
     });
   }
   auto finishPictures=[&] {
