@@ -54,9 +54,14 @@ HttpResult apiRequest(const Json &model, const std::string &resource,
                       std::atomic<bool> &cancel,
                       std::function<void(const char *, size_t)> chunks = {},
                       std::function<bool()> complete = {});
+struct ChatToolServices {
+  Json memories = Json::array(), image = Json::object();
+  std::string userText, userMessage, plotFont;
+  std::function<bool(const Json &)> approveImage;
+};
 void streamChat(const Json &model, Json input, std::atomic<bool> &cancel,
                 Events &events, int generation,
-                std::function<Json(const Json &)> compact = {});
+                std::function<Json(const Json &)> compact = {}, ChatToolServices tools = {});
 std::string generateTitle(Json model, const std::string &question,
                           const std::string &answer, int maxCharacters,
                           std::atomic<bool> &cancel, bool imageOnly = false);

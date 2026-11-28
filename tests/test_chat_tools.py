@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""Native UI and local fake-service coverage for PenChat's independent chat tools."""
+import base64
+import http.server
+import json
+import os
+from pathlib import Path
+import sqlite3
+import struct
+import tempfile
+import threading
+import time
+import zlib
+
+from image_gestures import capture
+from test_lvgl_app import Native, ROOT, wait_for
+
+OUT = ROOT / '.work/chat-tools-v1/ui'
+OUT.mkdir(parents=True, exist_ok=True)
+BINARY = Path(os.environ.get('PENCHAT_TEST_BINARY', ROOT/'build/host/penchat-lvgl'))
+SCHEMA = (ROOT/'native/lvgl-app/src/schema.hpp').read_text().split('R"SQL(')[1].split(')SQL"')[0]
+PNG = b'\x89PNG\r\n\x1a\n'
+def png_chunk(kind, data):
+    return struct.pack('!I',len(data))+kind+data+struct.pack('!I',zlib.crc32(kind+data))
+PNG += png_chunk(b'IHDR',struct.pack('!2I5B',72,48,8,2,0,0,0))
+PNG += png_chunk(b'IDAT',zlib.compress((b'\0'+bytes([34,132,198])*72)*48))
+PNG += png_chunk(b'IEND',b'')
+ENCODED = base64.b64encode(PNG).decode()
+
+class Fixture(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    def log_message(self,*args):
+        pass
+
+    def do_POST(self):
+        config=self.server
+        body=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        if self.path.endswith('/images/generations') or self.path.endswith(':generateContent'):
+            config.images.append((self.path,body,self.headers.get('Authorization'),self.headers.get('x-goog-api-key')))
+            if config.image_error:
+                return self.reply({'error':{'message':'private test-only image fixture'}},429)
+            if self.path.endswith(':generateContent'):
+                return self.reply({'candidates':[{'finishReason':'STOP','content':{'parts':[
+                    {'inlineData':{'mimeType':'image/png','data':ENCODED}}]}}]})
+            return self.reply({'data':[{'b64_json':ENCODED}]})
+        config.chat.append(body)
+        call=config.calls.pop(0) if config.calls else None
+        if config.pause and call is None:
+            config.pause.wait(10)
+        if config.protocol=='chat':
+            message={'role':'assistant','content':'Fixture answer'}
+            finish='stop'
+            if call:
+                name,args=call
+                message={'role':'assistant','content':None,'tool_calls':[{'type':'function',
+                    'id':'read_'+str(len(config.chat)),'function':{'name':name,'arguments':json.dumps(args,ensure_ascii=False)}}]}
+                finish='tool_calls'
+            return self.reply({'choices':[{'index':0,'message':message,'finish_reason':finish}]})
+        if config.protocol=='anthropic':
+            output=[{'type':'text','text':'Fixture answer'}]
+            if call:
+                output=[{'type':'tool_use','id':'use_'+str(len(config.chat)),'name':call[0],'input':call[1]}]
+            return self.reply({'type':'message','role':'assistant','content':output,'stop_reason':'tool_use' if call else 'end_turn'})
+        output=[{'type':'message','id':'m1','role':'assistant','status':'completed',
+            'content':[{'type':'output_text','text':'Fixture answer','annotations':[]}]}]
+        if call:
+            output=[{'type':'function_call','id':'fc1','call_id':'call_'+str(len(config.chat)),
+                'name':call[0],'arguments':json.dumps(call[1],ensure_ascii=False),'status':'completed'}]
+        return self.reply({'status':'completed','output':output})
+
+    def reply(self,value,status=200):
+        data=json.dumps(value).encode()
+        self.send_response(status);self.send_header('Content-Type','application/json')
+        self.send_header('Content-Length',str(len(data)));self.end_headers()
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError,ConnectionResetError):
+            pass
+
+def settings(path,values):
+    with sqlite3.connect(path/'penchat.db') as db:
+        for key,value in values.items():
+            db.execute('insert or replace into app_settings values(?,?,1)',(key,json.dumps(value,ensure_ascii=False)))
+
+def fixture(path,port,protocol,question,**overrides):
+    with sqlite3.connect(path/'penchat.db') as db:
+        db.executescript(SCHEMA)
+        settings_meta={'api':protocol,'compatibility':{'enabled':True,'streaming':False}}
+        base=f'http://127.0.0.1:{port}/v1'
+        db.execute('''insert into providers(id,name,type,base_url,api_key,metadata_json,created_at,updated_at)
+                      values('p','Chat Fixture','openai-compatible',?,'fixture-chat',?,1,1)''',(base,json.dumps(settings_meta)))
+        db.execute('''insert into providers(id,name,type,base_url,api_key,created_at,updated_at)
+                      values('img','Image Fixture','openai-compatible',?,'fixture-image',1,1)''',(base,))
+        db.execute('''insert into model_configs(id,provider_id,name,display_name,model_type,is_default,created_at,updated_at)
+                      values('a','p','fixture','Fixture','chat',1,1,1)''')
+        db.execute('insert into chat_drafts(draft_key,text) values(?,?)',('new',question))
+    settings(path,{'new_chat_web':'off','auto_title_enabled':False,'auto_context_compression':False,**overrides})
+
+def send(app):
+    state=app.diag()
+    app.tap(state['send_center_x2']//2,state['send_center_y2']//2)
+
+def done(app):
+    return wait_for(lambda:next((row for row in app.read_messages()
+        if row[0]=='assistant' and row[1] in ('complete','cancelled','error')),None),15)
+
+def artifacts(path):
+    with sqlite3.connect(path/'penchat.db') as db:
+        return db.execute('select stored_path,mime_type,width,height from message_assets order by created_at').fetchall()
+
+def memory(path):
+    with sqlite3.connect(path/'penchat.db') as db:
+        row=db.execute("select value_json from app_settings where key='chat_memory'").fetchone()
+        return json.loads(row[0]) if row else []
+
+def app_for(path,w=960,h=266):
+    return Native(BINARY,path,official_adapter=False,screen={'width':w,'height':h})
+
+def reset(server,protocol,calls):
+    server.chat=[];server.images=[];server.protocol=protocol;server.calls=list(calls)
+    server.pause=None;server.image_error=False
+
+def tools(body,protocol):
+    return {((tool.get('function') or tool)['name']) for tool in body.get('tools',[])}
+
+def test_plots(server):
+    for (w,h),protocol in zip(((960,266),(640,260),(568,1210)),('chat','responses','anthropic')):
+        with tempfile.TemporaryDirectory(dir=OUT) as directory:
+            path=Path(directory)
+            reset(server,protocol,[('plot_function',{'curves':[{'expression':'x^2'},{'expression':'1/x'}],'x_min':-4,'x_max':4})])
+            fixture(path,server.server_port,protocol,'画一下函数图像')
+            app=app_for(path,w,h)
+            try:
+                send(app);row=done(app)
+                assert row[1]=='complete' and 'penchat-image:' in row[2],row
+                assert 'plot_function' in tools(server.chat[0],protocol)
+                assert not any(name.startswith('web_') for name in tools(server.chat[0],protocol))
+                assert len(server.chat)==2 and not server.images
+                assert 'data:image' not in json.dumps(server.chat)
+                stored,mime,width,height=artifacts(path)[0]
+                assert (mime,width,height)==('image/png',800,480) and Path(stored).is_file()
+                capture(app,OUT/f'plot-{w}.png')
+                image=wait_for(lambda:next((item for item in app.diag()['chat_images']
+                    if item['y']>=0 and item['y']+item['height']<=h),None))
+                app.tap(image['x']+image['width']//2,image['y']+image['height']//2)
+                wait_for(lambda:app.diag()['image_viewer']['loaded'])
+                assert app.diag()['image_viewer']['frame']==[800,480]
+                capture(app,OUT/f'plot-viewer-{w}.png')
+            finally:
+                app.close()
+            app=app_for(path,w,h)
+            try:
+                assert len(artifacts(path))==1 and 'penchat-image:' in done(app)[2]
+            finally:
+                app.close()
+
+def image_settings(server,protocol,automatic=False):
+    return {'provider':'img','protocol':protocol,'model':'image-fixture','shape':'wide',
+        'base_url':f'http://127.0.0.1:{server.server_port}/'+('v1beta' if protocol=='gemini' else 'images-custom/v1'),
+        'automatic':automatic}
+
+def center(box):
+    return ((box[0]+box[2])//2,(box[1]+box[3])//2)
+
+def test_images(server):
+    for scenario,protocol,automatic,mode in [('accept','openai',False,'confirmed'),
+        ('decline','openai',False,'declined'),('gemini','gemini',True,'generated'),
+        ('provider_error','openai',True,'error'),('not_configured','openai',False,'unavailable'),
+        ('leave','openai',False,'cancelled')]:
+        with tempfile.TemporaryDirectory(dir=OUT) as directory:
+            path=Path(directory)
+            planned=[('generate_image',{'prompt':'Blue paper plane, no words'})]
+            if scenario=='gemini':
+                planned+=planned
+            reset(server,'chat',planned)
+            server.image_error=scenario=='provider_error'
+            config={} if scenario=='not_configured' else image_settings(server,protocol,automatic)
+            fixture(path,server.server_port,'chat','生成图片，画一张蓝色纸飞机',image_generation=config)
+            app=app_for(path)
+            try:
+                send(app)
+                if scenario in ('accept','decline','leave'):
+                    state=wait_for(lambda:(d if (d:=app.diag())['image_approval_pending'] else None))
+                    assert not server.images
+                    capture(app,OUT/f'image-{scenario}.png')
+                    x,y=center(state['chat_tool_confirmation'])
+                    if scenario=='leave':
+                        app.send('visibility',visible=False)
+                    else:
+                        app.tap(x+(110 if scenario=='decline' else 0),y)
+                row=done(app)
+                assert row[1]=='complete',row
+                assert len(server.images)==(1 if mode in ('confirmed','generated','error') else 0),scenario
+                if server.images:
+                    endpoint,body,bearer,key=server.images[0]
+                    if protocol=='gemini':
+                        assert endpoint=='/v1beta/models/image-fixture:generateContent' and bearer is None and key=='fixture-image'
+                        assert body['contents'][0]['parts']==[{'text':'Blue paper plane, no words'}]
+                        assert body['generationConfig']['imageConfig']['aspectRatio']=='3:2'
+                    else:
+                        assert endpoint=='/images-custom/v1/images/generations' and bearer=='Bearer fixture-image' and key is None
+                        assert body=={'model':'image-fixture','prompt':'Blue paper plane, no words','n':1,'size':'1536x1024'}
+                if mode in ('confirmed','generated'):
+                    assert len(artifacts(path))==1 and 'penchat-image:' in row[2]
+                    capture(app,OUT/f'image-result-{scenario}.png')
+                else:
+                    assert not artifacts(path),scenario
+            finally:
+                app.close()
+
+def test_memory(server):
+    with tempfile.TemporaryDirectory(dir=OUT) as directory:
+        path=Path(directory)
+        original='我喜欢简短回答'
+        reset(server,'chat',[('memory_change',{'operation':'add','text':original,'evidence':original})])
+        fixture(path,server.server_port,'chat',original,chat_memory_enabled=True)
+        app=app_for(path)
+        try:
+            send(app);assert done(app)[1]=='complete'
+            saved=memory(path)
+            assert len(saved)==1 and saved[0]['text']==original and saved[0]['source']=='model'
+            assert saved[0]['source_message']
+        finally:
+            app.close()
+        with sqlite3.connect(path/'penchat.db') as db:
+            db.execute("insert or replace into chat_drafts(draft_key,text) values('new','之后如何回复我？')")
+        settings(path,{'active_session_id':''})
+        reset(server,'chat',[])
+        app=app_for(path)
+        try:
+            send(app)
+            wait_for(lambda:bool(server.chat))
+            assert original in json.dumps(server.chat[0],ensure_ascii=False)
+        finally:
+            app.close()
+
+    for guard in ('off','paused','unsupported','conflict','failed','unattributed'):
+        with tempfile.TemporaryDirectory(dir=OUT) as directory:
+            path=Path(directory)
+            fresh='Prefer detailed answers'
+            prior={'id':'memory_existing','text':'Prefer short answers','source':'user','updated_at':1,'revision':1}
+            mutation=('memory_change',{'operation':'update','id':prior['id'],'text':fresh,'evidence':fresh})
+            reset(server,'chat',[mutation] if guard in ('conflict','failed','unattributed') else [])
+            fixture(path,server.server_port,'chat',fresh if guard!='unattributed' else 'What is saved?',
+                    chat_memory=[prior],chat_memory_enabled=guard!='off')
+            if guard in ('paused','unsupported'):
+                with sqlite3.connect(path/'penchat.db') as db:
+                    if guard=='paused':
+                        db.execute("insert into chat_sessions(id,title,status,created_at,updated_at,last_message_at,metadata_json) values('s','Fixture','active',1,1,1,?)",
+                            (json.dumps({'chat_preferences':{'memory_paused':True}}),))
+                        db.execute("update chat_drafts set draft_key='s'")
+                    else:
+                        db.execute("update model_configs set capabilities_json=?", (json.dumps({'tool_support':'unsupported'}),))
+                if guard=='paused':
+                    settings(path,{'active_session_id':'s'})
+            if guard in ('conflict','failed'):
+                server.pause=threading.Event()
+            app=app_for(path)
+            try:
+                send(app)
+                if guard in ('conflict','failed'):
+                    wait_for(lambda:len(server.chat)==2)
+                    assert memory(path)==[prior]
+                    if guard=='failed':
+                        state=app.diag()
+                        app.tap(state['send_center_x2']//2,state['send_center_y2']//2)
+                        assert done(app)[1]=='cancelled'
+                    else:
+                        manual=dict(prior,text='Prefer numbered lists',revision=2)
+                        # A second writer in this fixture models the setting's revision
+                        # conflict on the same row, including cache invalidation on reopen.
+                        settings(path,{'chat_memory':[manual]})
+                        server.pause.set()
+                        assert done(app)[1]=='complete'
+                        assert memory(path)==[manual]
+                else:
+                    assert done(app)[1]=='complete'
+                if guard in ('off','paused','unsupported'):
+                    assert 'memory_search' not in tools(server.chat[0],'chat')
+                    assert prior['text'] not in json.dumps(server.chat[0])
+                if guard in ('failed','unattributed'):
+                    assert memory(path)==[prior]
+            finally:
+                if server.pause:
+                    server.pause.set()
+                app.close()
+
+def test_tool_settings(server):
+    for w,h in ((960,266),(640,260),(568,1210)):
+        with tempfile.TemporaryDirectory(dir=OUT) as directory:
+            path=Path(directory)
+            fixture(path,server.server_port,'chat','',quick_official_keyboard=True)
+            app=app_for(path,w,h)
+            try:
+                app.open_settings();app.setting('chat_memory')
+                wait_for(lambda:app.diag()['view']=='chat_memory')
+                assert not app.diag()['settings']['rows']['memory_enabled']['checked']
+                app.setting('memory_enabled')
+                state=wait_for(lambda:(d if (d:=app.diag())['chat_tool_confirmation'] else None))
+                app.tap(*center(state['chat_tool_confirmation']))
+                wait_for(lambda:app.diag()['settings']['rows']['memory_enabled']['checked'])
+                app.setting('memory_add')
+                wait_for(lambda:app.diag()['editor']['active'])
+                app.editor_action('official')
+                request=app.receive('keyboard.open')
+                app.send('keyboard.result',requestId=request['requestId'],confirmed=True,text='Prefer metric units')
+                wait_for(lambda:bool(memory(path)))
+                entry=memory(path)[0]
+                assert entry['text']=='Prefer metric units' and entry['source']=='user'
+                capture(app,OUT/f'memory-settings-{w}.png')
+                app.setting('memory:'+entry['id'])
+                from choice_ui import select
+                select(app,'forget')
+                wait_for(lambda:not memory(path))
+                app.to_chat()
+                app.open_settings();app.setting('image_generation')
+                wait_for(lambda:app.diag()['view']=='image_generation')
+                app.setting('image_approval');select(app,'auto')
+                with sqlite3.connect(path/'penchat.db') as db:
+                    config=db.execute("select value_json from app_settings where key='image_generation'").fetchone()
+                assert json.loads(config[0])['automatic'] is True
+                capture(app,OUT/f'image-settings-{w}.png')
+            finally:
+                app.close()
+
+
+if __name__=='__main__':
+    with http.server.ThreadingHTTPServer(('127.0.0.1',0),Fixture) as server:
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        try:
+            test_plots(server)
+            print('Plots through all three chat protocols and UI sizes passed',flush=True)
+            test_images(server)
+            print('Image request confirmation, no-call paths, two protocols and duplicate guard passed',flush=True)
+            test_memory(server)
+            print('Cross-chat memory, pause, provenance, rollback and manual conflict passed',flush=True)
+            test_tool_settings(server)
+            print('Memory and image settings interactions passed in all layouts',flush=True)
+        finally:
+            server.shutdown()

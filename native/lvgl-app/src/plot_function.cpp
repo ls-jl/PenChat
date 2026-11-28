@@ -1,0 +1,299 @@
+#include "plot_function.hpp"
+#include <cairo.h>
+#include <cairo-ft.h>
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include <stb_image_write.h>
+#include <cstring>
+#include <algorithm>
+#include <array>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <vector>
+
+namespace penchat {
+namespace {
+constexpr double Pi = 3.14159265358979323846;
+enum class Op { Number, X, Add, Subtract, Multiply, Divide, Power, Negate,
+                Sin, Cos, Tan, Asin, Acos, Atan, Sqrt, Abs, Ln, Log, Exp };
+struct Instruction { Op op; double number=0; };
+struct Expression {
+  std::vector<Instruction> code;
+  double operator()(double x) const {
+    std::array<double,256> stack{};
+    size_t n=0;
+    for (const auto &i : code) {
+      switch (i.op) {
+        case Op::Number: stack[n++]=i.number; continue;
+        case Op::X: stack[n++]=x; continue;
+        case Op::Add: stack[n-2]+=stack[n-1]; --n; break;
+        case Op::Subtract: stack[n-2]-=stack[n-1]; --n; break;
+        case Op::Multiply: stack[n-2]*=stack[n-1]; --n; break;
+        case Op::Divide: stack[n-2]/=stack[n-1]; --n; break;
+        case Op::Power: stack[n-2]=std::pow(stack[n-2],stack[n-1]); --n; break;
+        case Op::Negate: stack[n-1]=-stack[n-1]; break;
+        case Op::Sin: stack[n-1]=std::sin(stack[n-1]); break;
+        case Op::Cos: stack[n-1]=std::cos(stack[n-1]); break;
+        case Op::Tan: stack[n-1]=std::tan(stack[n-1]); break;
+        case Op::Asin: stack[n-1]=std::asin(stack[n-1]); break;
+        case Op::Acos: stack[n-1]=std::acos(stack[n-1]); break;
+        case Op::Atan: stack[n-1]=std::atan(stack[n-1]); break;
+        case Op::Sqrt: stack[n-1]=std::sqrt(stack[n-1]); break;
+        case Op::Abs: stack[n-1]=std::fabs(stack[n-1]); break;
+        case Op::Ln: stack[n-1]=std::log(stack[n-1]); break;
+        case Op::Log: stack[n-1]=std::log10(stack[n-1]); break;
+        case Op::Exp: stack[n-1]=std::exp(stack[n-1]); break;
+      }
+      if (!std::isfinite(stack[n-1])) return std::numeric_limits<double>::quiet_NaN();
+    }
+    return stack[0];
+  }
+};
+class Parser {
+  const std::string &text_;
+  size_t p_=0;
+  Expression result_;
+  char peek() {
+    while (p_<text_.size()&&std::isspace(static_cast<unsigned char>(text_[p_]))) ++p_;
+    return p_<text_.size()?text_[p_]:0;
+  }
+  bool take(char c) { if(peek()!=c)return false; ++p_;return true; }
+  bool pi() const { return text_.compare(p_,2,"π")==0; }
+  [[noreturn]] void error(const std::string &why) const {
+    throw std::runtime_error("函数表达式第 "+std::to_string(p_+1)+" 字节："+why);
+  }
+  void emit(Op op, double value=0) {
+    if(result_.code.size()>=256)error("表达式过于复杂");
+    result_.code.push_back({op,value});
+  }
+  void sum(int depth) {
+    if(depth>32)error("嵌套超过 32 层");
+    product(depth);
+    for(;;) {
+      if(take('+')) {product(depth);emit(Op::Add);}
+      else if(take('-')) {product(depth);emit(Op::Subtract);}
+      else return;
+    }
+  }
+  void product(int depth) {
+    unary(depth);
+    for(;;) {
+      if(take('*')) {unary(depth);emit(Op::Multiply);}
+      else if(take('/')) {unary(depth);emit(Op::Divide);}
+      else if(peek()=='('||std::isalpha(static_cast<unsigned char>(peek()))||pi()) {
+        unary(depth);emit(Op::Multiply);
+      } else return;
+    }
+  }
+  void unary(int depth) {
+    if(depth>32)error("嵌套超过 32 层");
+    if(take('+')) {unary(depth+1);return;}
+    if(take('-')) {unary(depth+1);emit(Op::Negate);return;}
+    atom(depth);
+    if(take('^')) {unary(depth+1);emit(Op::Power);}
+  }
+  void atom(int depth) {
+    if(take('(')) {sum(depth+1);if(!take(')'))error("缺少右括号");return;}
+    if(pi()) {p_+=2;emit(Op::Number,Pi);return;}
+    if(std::isdigit(static_cast<unsigned char>(peek()))||peek()=='.') {
+      const auto start=p_;
+      while(p_<text_.size()&&std::isdigit(static_cast<unsigned char>(text_[p_])))++p_;
+      if(p_<text_.size()&&text_[p_]=='.') {
+        ++p_;while(p_<text_.size()&&std::isdigit(static_cast<unsigned char>(text_[p_])))++p_;
+      }
+      if(p_+1<text_.size()&&(text_[p_]=='e'||text_[p_]=='E')&&
+         (std::isdigit(static_cast<unsigned char>(text_[p_+1]))||text_[p_+1]=='+'||text_[p_+1]=='-')) {
+        size_t end=p_+1;
+        if(text_[end]=='+'||text_[end]=='-')++end;
+        const auto digits=end;
+        while(end<text_.size()&&std::isdigit(static_cast<unsigned char>(text_[end])))++end;
+        if(digits!=end)p_=end;
+      }
+      const auto token=text_.substr(start,p_-start);
+      char *end=nullptr;
+      const double n=std::strtod(token.c_str(),&end);
+      if(token=="."||!end||*end||!std::isfinite(n))error("数字无效");
+      emit(Op::Number,n);return;
+    }
+    const auto start=p_;
+    while(p_<text_.size()&&std::isalpha(static_cast<unsigned char>(text_[p_])))++p_;
+    const auto name=text_.substr(start,p_-start);
+    if(name=="x") {emit(Op::X);return;}
+    if(name=="pi"||name=="e") {emit(Op::Number,name=="pi"?Pi:std::exp(1.));return;}
+    static const std::map<std::string,Op> functions{
+      {"sin",Op::Sin},{"cos",Op::Cos},{"tan",Op::Tan},{"asin",Op::Asin},{"acos",Op::Acos},
+      {"atan",Op::Atan},{"sqrt",Op::Sqrt},{"abs",Op::Abs},{"ln",Op::Ln},{"log",Op::Log},{"exp",Op::Exp}};
+    auto f=functions.find(name);
+    if(f==functions.end())error("需要数字、x 或支持的函数");
+    if(!take('('))error("函数参数须用括号");
+    sum(depth+1);
+    if(!take(')'))error("缺少右括号");
+    emit(f->second);
+  }
+public:
+  explicit Parser(const std::string &text):text_(text) {}
+  Expression parse() {
+    if(text_.empty()||text_.size()>384)error("长度无效或超过 384 字节");
+    if(take('y')&&!take('='))error("仅支持 y=f(x)");
+    sum(0);
+    if(peek()||p_<text_.size())error("存在无法识别的字符");
+    return std::move(result_);
+  }
+};
+struct Curve { std::string legend; Expression expression; };
+void selectPlotFont(cairo_t *cr,const std::string &path) {
+  if(!path.empty()) {
+    struct Font {
+      FT_Library library=nullptr;
+      FT_Face face=nullptr;
+      ~Font(){if(face)FT_Done_Face(face);if(library)FT_Done_FreeType(library);}
+    };
+    auto font=std::unique_ptr<Font>(new Font);
+    if(!FT_Init_FreeType(&font->library)&&!FT_New_Face(font->library,path.c_str(),0,&font->face)) {
+      auto handle=cairo_ft_font_face_create_for_ft_face(font->face,0);
+      static cairo_user_data_key_t key;
+      if(cairo_font_face_set_user_data(handle,&key,font.get(),[](void *owner){
+           delete static_cast<Font *>(owner);
+         })==CAIRO_STATUS_SUCCESS) {
+        font.release();
+        cairo_set_font_face(cr,handle);
+        cairo_font_face_destroy(handle);
+        return;
+      }
+      cairo_font_face_destroy(handle);
+    }
+  }
+  cairo_select_font_face(cr,"Sans",CAIRO_FONT_SLANT_NORMAL,CAIRO_FONT_WEIGHT_NORMAL);
+}
+double tickStep(double span) {
+  const double target=span/7, base=std::pow(10.,std::floor(std::log10(target)));
+  const double ratio=target/base;
+  return base*(ratio<=1?1:ratio<=2?2:ratio<=5?5:10);
+}
+
+}
+
+double evaluatePlotExpression(const std::string &expression,double x) {
+  return Parser(expression).parse()(x);
+}
+std::string renderFunctionPlot(const Json &args,std::atomic<bool> &cancel,const std::string &fontPath) {
+  const auto &lines=args.at("curves");
+  if(!lines.is_array()||lines.empty()||lines.size()>3)throw std::runtime_error("请选择 1 至 3 条函数");
+  std::vector<Curve> curves;
+  for(const auto &entry:lines) {
+    if(!entry.is_object()||entry.size()>2||!entry.contains("expression"))
+      throw std::runtime_error("每条曲线需要 expression，可选 name");
+    const auto expression=entry.at("expression").get<std::string>();
+    const auto name=entry.value("name",std::string());
+    if(name.size()>96)throw std::runtime_error("曲线名称过长");
+    if(!name.empty()&&entry.size()!=2)throw std::runtime_error("曲线名称无效");
+    if(entry.size()==2&&!entry.contains("name"))throw std::runtime_error("曲线包含未知参数");
+    curves.push_back({(name.empty()?"":name+"  ")+expression,Parser(expression).parse()});
+  }
+  const auto range=[](double low,double high) {
+    return std::isfinite(low)&&std::isfinite(high)&&std::fabs(low)<=1e9&&std::fabs(high)<=1e9&&high-low>=1e-8;
+  };
+  const auto x0=args.value("x_min",-10.0),x1=args.value("x_max",10.0);
+  if(!range(x0,x1))throw std::runtime_error("横轴范围无效");
+  constexpr int Samples=1536;
+  std::vector<std::vector<double>> values;
+  std::vector<double> finite;
+  for(const auto &curve:curves) {
+    std::vector<double> row;
+    for(int i=0;i<=Samples;++i) {
+      if(i%64==0&&cancel)throw std::runtime_error("绘图已取消");
+      const auto y=curve.expression(x0+(x1-x0)*i/Samples);
+      row.push_back(y);
+      if(std::isfinite(y)&&std::fabs(y)<=1e9)finite.push_back(y);
+    }
+    values.push_back(std::move(row));
+  }
+  if(finite.empty())throw std::runtime_error("指定范围内没有可绘制的函数值");
+  std::sort(finite.begin(),finite.end());
+  auto low=finite[finite.size()/50],high=finite[finite.size()-1-finite.size()/50];
+  const double pad=std::max({(high-low)*.1,std::max(std::fabs(low),std::fabs(high))*1e-8,1e-6});
+  if(high-low<1e-8){low-=1;high+=1;}
+  const auto y0=args.value("y_min",std::max(-1e9,low-pad)),y1=args.value("y_max",std::min(1e9,high+pad));
+  if(!range(y0,y1))throw std::runtime_error("纵轴范围无效");
+
+  constexpr int W=800,H=480,L=92,T=22,R=774,B=360;
+  std::unique_ptr<cairo_surface_t,decltype(&cairo_surface_destroy)> surface(
+    cairo_image_surface_create(CAIRO_FORMAT_RGB24,W,H),cairo_surface_destroy);
+  std::unique_ptr<cairo_t,decltype(&cairo_destroy)> canvas(cairo_create(surface.get()),cairo_destroy);
+  auto cr=canvas.get();
+  if(cairo_status(cr)!=CAIRO_STATUS_SUCCESS)throw std::runtime_error("不能分配绘图画布");
+  const auto px=[&](double x){return L+(x-x0)/(x1-x0)*(R-L);};
+  const auto py=[&](double y){return B-(y-y0)/(y1-y0)*(B-T);};
+  const auto color=[&](double r,double g,double b){cairo_set_source_rgb(cr,r,g,b);};
+  const auto line=[&](double a,double b,double x,double y) {
+    cairo_move_to(cr,a,b);cairo_line_to(cr,x,y);cairo_stroke(cr);
+  };
+  const auto caption=[&](double x,double y,const std::string &s) {
+    cairo_move_to(cr,x,y);cairo_show_text(cr,s.c_str());
+  };
+  color(.98,.985,1);cairo_paint(cr);
+  selectPlotFont(cr,fontPath);
+  cairo_set_font_size(cr,15);cairo_set_line_width(cr,1);
+  for(bool horizontal:{true,false}) {
+    const auto lo=horizontal?x0:y0,hi=horizontal?x1:y1,step=tickStep(hi-lo);
+    for(int i=0;i<12;++i) {
+      const auto tick=(std::ceil(lo/step)+i)*step;
+      if(tick>hi)break;
+      const auto coordinate=horizontal?px(tick):py(tick);
+      color(.85,.87,.91);
+      if(horizontal)line(coordinate,T,coordinate,B);else line(L,coordinate,R,coordinate);
+      char label[24];std::snprintf(label,sizeof(label),"%.5g",tick==0?0:tick);
+      color(.18,.23,.32);
+      if(horizontal)caption(coordinate-12,B+20,label);else caption(8,coordinate+5,label);
+    }
+  }
+  color(.3,.36,.44);cairo_rectangle(cr,L,T,R-L,B-T);cairo_stroke(cr);
+  if(x0<0&&x1>0)line(px(0),T,px(0),B);
+  if(y0<0&&y1>0)line(L,py(0),R,py(0));
+  caption(R-10,B+43,"x");caption(L-18,T-4,"y");
+  const double shades[][3]={{.04,.31,.77},{.75,.08,.21},{.03,.47,.27}};
+  for(size_t n=0;n<values.size();++n) {
+    cairo_save(cr);cairo_rectangle(cr,L,T,R-L,B-T);cairo_clip(cr);
+    color(shades[n][0],shades[n][1],shades[n][2]);cairo_set_line_width(cr,2.5);
+    for(int i=1;i<=Samples;++i) {
+      const auto a=values[n][i-1],b=values[n][i];
+      if(!std::isfinite(a)||!std::isfinite(b)||std::fabs(b-a)>(y1-y0)*.7)continue;
+      const auto xa=x0+(x1-x0)*(i-1)/Samples,xb=x0+(x1-x0)*i/Samples;
+      const auto middle=curves[n].expression((xa+xb)/2);
+      if(!std::isfinite(middle)||std::fabs(middle-(a+b)/2)>(y1-y0)*.16)continue;
+      const auto clipY=[&](double v){return py(std::max(y0-2*(y1-y0),std::min(y1+2*(y1-y0),v)));};
+      line(px(xa),clipY(a),px(xb),clipY(b));
+    }
+    cairo_restore(cr);
+    color(shades[n][0],shades[n][1],shades[n][2]);
+    const int y=B+52+int(n)*20;
+    cairo_set_line_width(cr,3);line(L,y-5,L+20,y-5);
+    cairo_save(cr);cairo_rectangle(cr,L+28,y-17,R-L-28,20);cairo_clip(cr);
+    caption(L+28,y,curves[n].legend);
+    cairo_restore(cr);
+  }
+  if(cancel)throw std::runtime_error("绘图已取消");
+  std::string png;
+  cairo_surface_flush(surface.get());
+  const auto surfaceData=cairo_image_surface_get_data(surface.get());
+  const int stride=cairo_image_surface_get_stride(surface.get());
+  std::vector<unsigned char> pixels(W*H*3);
+  for(int y=0;y<H;++y)for(int x=0;x<W;++x) {
+    uint32_t color=0;
+    std::memcpy(&color,surfaceData+y*stride+x*4,4);
+    const auto i=(y*W+x)*3;
+    pixels[i]=uint8_t(color>>16);pixels[i+1]=uint8_t(color>>8);pixels[i+2]=uint8_t(color);
+  }
+  const auto append=[](void *context,void *data,int size) {
+    static_cast<std::string *>(context)->append(static_cast<const char *>(data),size);
+  };
+  if(!stbi_write_png_to_func(append,&png,W,H,3,pixels.data(),W*3)||png.empty())
+    throw std::runtime_error("函数图像编码失败");
+  return png;
+}
+}

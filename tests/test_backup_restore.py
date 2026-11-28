@@ -101,6 +101,25 @@ class Restore(unittest.TestCase):
   self.assertEqual(sql(self.data,"select value_json from app_settings where key='active_session_id'")[0][0],json.dumps('current-only'))
   self.assertEqual(json.loads(sql(self.data,"select metadata_json from chat_sessions where id='conflict'")[0][0])['title_state'],'manual')
   self.assertEqual((self.pub/'same.txt').read_text(),'backup file');self.assertEqual(json.loads((self.data/'ime/user.json').read_text())['records'][0]['count'],2)
+ def test_chat_memory_uses_the_setting_conflict_and_validates_contents(self):
+  incoming=[{'id':'memory-1','revision':1,'updated_at':1,'text':'Prefer short answers',
+             'source':'model','source_message':'message-source-new'}]
+  current=[{'id':'memory-2','revision':2,'updated_at':2,'text':'Prefer numbered lists','source':'user'}]
+  for path,value in [(self.src,incoming),(self.data,current)]:
+   sql(path,"insert into app_settings values('chat_memory',?,1)",(json.dumps(value),))
+  self.pack();p=self.open()
+  plan=p.preview(self.id);self.assertNotIn('error',plan,plan)
+  item=next(u for u in plan['items'] if u['name']=='跨会话记忆记录')
+  self.assertTrue(item['conflict'])
+  self.assertNotIn('error',p.cmd('commit',choices=self.choices(plan,'skip')))
+  self.assertEqual(json.loads(sql(self.data,"select value_json from app_settings where key='chat_memory'")[0][0]),current)
+  plan=p.preview(self.id);self.assertNotIn('error',plan,plan)
+  self.assertNotIn('error',p.cmd('commit',choices=self.choices(plan)))
+  self.assertEqual(json.loads(sql(self.data,"select value_json from app_settings where key='chat_memory'")[0][0]),incoming)
+  incoming[0]['revision']=0
+  sql(self.src,"update app_settings set value_json=? where key='chat_memory'",(json.dumps(incoming),))
+  self.pack()
+  self.assertIn('error',p.preview(self.id))
  def test_falcon_repeated_slashes_restore_and_survive_startup_asset_gc(self):
   alias=str(self.data.parent)+'//'+self.data.name+'/'
   for column in ['stored_path','display_src']:

@@ -1,0 +1,74 @@
+#include "chat_memory.hpp"
+#include "generated_image.hpp"
+#include "plot_function.hpp"
+#include "tools.hpp"
+#include <cmath>
+#include <iostream>
+#include <stdexcept>
+
+using namespace penchat;
+namespace {
+void check(bool ok,const char *message) { if(!ok)throw std::runtime_error(message); }
+template<class Work> void rejects(Work work) {
+  bool failed=false;
+  try {work();}catch(const std::exception &){failed=true;}
+  check(failed,"invalid input accepted");
+}
+}
+int main() {
+  check(evaluatePlotExpression("y=-x^2+2x+2(1+x)",3)==5,"implicit multiplication or precedence");
+  check(evaluatePlotExpression("2^3^2",0)==512,"right associative power");
+  check(std::fabs(evaluatePlotExpression("sin(π/2)+ln(e)+log(100)",0)-4)<1e-8,"functions");
+  check(std::isnan(evaluatePlotExpression("sqrt(x)",-1)),"out of domain");
+  rejects([]{evaluatePlotExpression("x;print(7)",0);});
+  rejects([]{evaluatePlotExpression(std::string(34,'(')+"x"+std::string(34,')'),0);});
+  std::atomic<bool> cancel{false};
+  const Json graph={{"curves",Json::array({{{"expression","tan(x)"}},{{"expression","sqrt(x)"}},{{"expression","x^2"}}})}};
+  const auto png=renderFunctionPlot(graph,cancel);
+  const auto shape=validateGeneratedImage(png);
+  check(shape["width"]==800&&shape["height"]==480,"plot png geometry");
+  auto invalid=graph;invalid["x_min"]=30;
+  rejects([&]{renderFunctionPlot(invalid,cancel);});
+  cancel=true;
+  rejects([&]{renderFunctionPlot(graph,cancel);});
+
+  Json entries=Json::array();
+  changeMemory(entries,"add","","I prefer short answers",false,"message_fixture");
+  changeMemory(entries,"add","","Use kilometres",true);
+  const auto id=entries[0]["id"].get<std::string>();
+  check(entries[0]["source_message"]=="message_fixture","origin");
+  rejects([&]{changeMemory(entries,"add","","My API key is xyz",false);});
+  const auto baseline=entries;
+  auto proposed=entries;
+  changeMemory(proposed,"update",id,"I prefer detailed answers",false);
+  changeMemory(entries,"update",id,"I prefer bullet points",true);
+  check(!mergeMemoryChanges(entries,baseline,proposed),"manual edit conflict");
+  check(entries[0]["text"]=="I prefer bullet points","conflict mutated records");
+  auto other=baseline;
+  changeMemory(other,"add","","Use metric units",true);
+  check(mergeMemoryChanges(other,baseline,proposed)&&other.size()==3,"merge independent edit");
+  check(memoryMatches(other,"kilometres").front()["text"]=="Use kilometres","relevance");
+  changeMemory(other,"forget",id,"",true);
+  check(other.size()==2,"forget");
+
+  Json cfg={{"protocol","openai"},{"base_url","https://example.org/custom/v1"},
+    {"api_key","test-only"},{"model","image-fixture"},{"shape","wide"}};
+  auto openai=generatedImageRequest(cfg,"A test image");
+  check(openai.url=="https://example.org/custom/v1/images/generations"&&
+    openai.body["size"]=="1536x1024"&&openai.headers["Authorization"]=="Bearer test-only","OpenAI wire");
+  cfg["protocol"]="gemini";cfg["base_url"]="https://example.org/gemini/v1beta";
+  auto gemini=generatedImageRequest(cfg,"A test image");
+  check(gemini.url=="https://example.org/gemini/v1beta/models/image-fixture:generateContent"&&
+    gemini.headers["x-goog-api-key"]=="test-only"&&!gemini.headers.contains("Authorization")&&
+    gemini.body["generationConfig"]["imageConfig"]["aspectRatio"]=="3:2","Gemini wire");
+  rejects([&]{decodeGeneratedImageResponse(cfg,{{"promptFeedback",{{"blockReason","SAFETY"}}}});});
+  cfg["protocol"]="openai";
+  rejects([&]{decodeGeneratedImageResponse(cfg,{{"data",Json::array({{{"url","http://example.org/img.png"}}})}});});
+  rejects([&]{decodeGeneratedImageResponse(cfg,{{"data",Json::array({{{"b64_json","A==="}}})}});});
+  cfg["base_url"]="https://test-only@example.org/v1";
+  rejects([&]{generatedImageRequest(cfg,"A test image");});
+
+  auto defs=wireToolDefinitions({{"web_enabled",false},{"plot_enabled",true},{"memory_enabled",true}});
+  check(defs.size()==2&&defs[0]["name"]=="plot_function"&&defs[1]["name"]=="memory_search","per-tool gates");
+  std::cout<<"Plot, memory, image adapters and independent registration passed\n";
+}

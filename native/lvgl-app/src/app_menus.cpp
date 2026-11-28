@@ -71,6 +71,11 @@ void App::toggleAttachments() {
   names.push_back(webEnabled(sessionPreferences_, db_.settings()) ? "联网搜索 · 已开启"
                                                                   : "联网搜索 · 已关闭");
   icons.push_back("globe");
+  if(db_.settings().value("chat_memory_enabled",false)) {
+    ids.push_back("memory_pause");
+    names.push_back(sessionPreferences_.value("memory_paused",false)?"恢复本会话记忆":"暂停本会话记忆");
+    icons.push_back("settings");
+  }
   ids.push_back("session_info");
   names.push_back("会话信息");
   icons.push_back("info");
@@ -94,6 +99,13 @@ void App::toggleAttachments() {
       if (actionId == "session_info") {
         if(!finishChatEditorForNavigation())return;
         openSessionInfo();
+        return;
+      }
+      if(actionId=="memory_pause") {
+        const bool paused=!sessionPreferences_.value("memory_paused",false);
+        sessionPreferences_["memory_paused"]=paused;
+        savePreferences();closeAttachments();
+        replyToast(paused?"本会话已暂停记忆":"本会话已恢复记忆");
         return;
       }
       if (actionId == "web") {

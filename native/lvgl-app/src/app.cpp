@@ -1,3 +1,4 @@
+#include "chat_memory.hpp"
 #include "emoji.hpp"
 #include "attachment_layout.hpp"
 #include "app.hpp"
@@ -76,7 +77,7 @@ App::App(Database &db, Bridge &bridge, Display &display, Input &input,
       scanner_(events_, workspace, dataDir),
       rich_(fontPath, resources,
             join(workspace, "assets/fonts/DejaVuSans.ttf"), uiMetrics_),
-      workspace_(std::move(workspace)), dataDir_(std::move(dataDir)) {
+      workspace_(std::move(workspace)), dataDir_(std::move(dataDir)), plotFontPath_(fontPath) {
   editorMultiLineAllowed_=camera::deviceCapabilities().multiLineOcr;
 #ifndef PENCHAT_NATIVE_DEVICE
   if(const char *test=std::getenv("PENCHAT_TEST_SINGLE_LINE_OCR"))editorMultiLineAllowed_=std::string(test)!="1";
@@ -838,6 +839,8 @@ void App::build() {
     chat();
   else if (view_ == "settings")
     settingsPage();
+  else if(view_=="chat_memory")chatMemoryPage();
+  else if(view_=="image_generation")imageGenerationPage();
   else if (view_ == "ui_scale")
     uiScalePage();
   else if (view_ == "font_size")
@@ -1068,6 +1071,8 @@ void App::modal(const std::string &title, const std::string &text) {
         auto app=static_cast<App *>(lv_event_get_user_data(e));
         if(app->modal_!=lv_event_get_target_obj(e))return;
         app->modal_=nullptr;app->modalButtons_.clear();app->modalScroll_=nullptr;
+        if(app->imageApprovalModal_==lv_event_get_target_obj(e))app->imageApprovalModal_=nullptr;
+        app->chatToolConfirmation_=nullptr;
         if(app->chatControls_)lv_obj_set_hidden(app->chatControls_,false);
         app->updateChatControls(true);
       },
@@ -1547,6 +1552,12 @@ void App::richMessage(lv_obj_t *parent, const std::string &text, int width,
           image(
               h, path, 0, 0, width, imageHeight,
               [this, path] { requestImageViewer(path); }, false, true);
+          const auto assetKind=asset.value("kind",std::string());
+          if(assetKind=="plot"||assetKind=="generated") {
+            auto caption=label(parent,asset.value("title",r.text),0,0,width,UiFont::FormNote,theme::palette().muted);
+            lv_label_set_long_mode(caption,LV_LABEL_LONG_MODE_DOTS);
+            continue;
+          }
           auto caption=button(
               parent, r.text.empty() ? "图片来源" : r.text, 0, 0, width, uiMetrics_.dp(44),
               [this, asset] {
@@ -2384,6 +2395,13 @@ void App::settingsPage() {
       webPolicy == "off" ? "默认关闭" : webPolicy == "recent" ? "使用最近一次状态" : "默认开启",
       [this] { webPolicyPicker(); }, -1, false, true);
 
+  row("plot_enabled","本地函数绘图",config.value("plot_enabled",true)?"允许模型绘图":"已关闭",[this]{
+    db_.setting("plot_enabled",!db_.settings().value("plot_enabled",true));build();
+  },config.value("plot_enabled",true));
+  row("chat_memory","跨会话记忆",config.value("chat_memory_enabled",false)?"已开启 · 管理记忆":"已关闭",
+      [this]{show("chat_memory");});
+  row("image_generation","文生图","图片模型、服务商和调用确认",[this]{show("image_generation");});
+
   section("chat", "聊天");
   row("presets", "会话预设", "管理会话配置", [this] { show("presets"); });
   const auto reasoningMode = config.value("reasoning_display", std::string("collapsed"));
@@ -2550,6 +2568,7 @@ void App::goBack() {
   if(onboardingConfig_&&view_=="provider"&&providerForm_.empty()){onboardingConfig_=false;show("onboarding");return;}
   if(view_=="backup_restore"){backups_->cancel();backupReload_=false;show("settings");return;}
   if (view_ == "update") { updateBack(); return; }
+  if(view_=="chat_memory"||view_=="image_generation"){show("settings");return;}
   if (view_ == "feedback") {
     feedback_->request("keys.cancel");
     if (feedbackView_ == "form") show("settings");
@@ -2789,6 +2808,7 @@ void App::persistReply(const std::string &status, const Json &error) {
     return;
   if(status=="complete" && !messageTimeline_.contains("completed_at"))messageTimeline_["completed_at"]=nowMs();
   auto metadata=reasoningMetadata_;metadata["timeline"]=messageTimeline_;
+  reasoningMetadata_.erase("_memory_change");
   db_.queueMessage(session_, assistant_, networkGeneration_, ++saveVersion_, output_,
                    reasoning_, status, error, metadata);
   persistDirty_ = false;
@@ -2858,6 +2878,26 @@ void App::sendPrepared(Json model, Json input, const std::string &retryId,
     model["web_enabled"] = webEnabled(sessionPreferences_, db_.settings());
   model["web_binary"] = join(workspace_, "assets/bin/penchat-web-search");
   model["web_asset_root"] = join(dataDir_, "assets");
+  const auto toolSettings=db_.settings();
+  try {
+    validateToolModel(model);
+    model["plot_enabled"]=toolSettings.value("plot_enabled",true);
+    model["memory_enabled"]=toolSettings.value("chat_memory_enabled",false)&&
+        !sessionPreferences_.value("memory_paused",false);
+    model["memory_writable"]=retryId.empty()&&hasChatText(draft);
+    model["image_generation_enabled"]=retryId.empty()&&hasChatText(draft);
+  } catch(const std::exception &) {
+    model["web_enabled"]=false;
+  }
+  ChatToolServices services;
+  services.userText=normalizedChatText(draft);
+  services.plotFont=plotFontPath_;
+  if(model.value("memory_enabled",false)) {
+    try {services.memories=chatMemoryEntries(toolSettings);}
+    catch(const std::exception &) {model["memory_enabled"]=false;}
+  }
+  auto imageSettings=toolSettings.value("image_generation",Json::object());
+  if(!imageSettings.is_object())imageSettings=Json::object();
   bindPreferences(model);
   sessionPreferences_["has_sent"] = true;
   std::string preparedAssistant;
@@ -2865,6 +2905,12 @@ void App::sendPrepared(Json model, Json input, const std::string &retryId,
     const auto sent=db_.commitDraftSend(contextDraft_,session_,normalizedChatText(draft),
         sessionPreferences_,model,sendActionAt_,prepared,checkpoint);
     preparedAssistant=sent.at("message").get<std::string>();
+    if(model.value("memory_writable",false)) {
+      const auto source=db_.query("SELECT id,output_text FROM chat_messages WHERE role='user' AND session_id=? ORDER BY seq DESC LIMIT 1",{session_});
+      if(!source.empty()&&source[0]["output_text"]==services.userText)
+        services.userMessage=source[0]["id"].get<std::string>();
+      else model["memory_writable"]=false;
+    }
     loadDraft(session_);
   }
   if (network_.joinable())
@@ -2894,10 +2940,45 @@ void App::sendPrepared(Json model, Json input, const std::string &retryId,
   persistDirty_ = false;
   saveInFlight_ = false;
   saveVersion_ = 0;
+  auto approval=std::make_shared<std::atomic<int>>(0);
+  imageApproval_=approval;
   network_ = std::thread([this, model = std::move(model), input = std::move(input),
-                          session = session_, message = assistant_, generation] {
+                          session = session_, message = assistant_, generation, approval,
+                          services=std::move(services), imageSettings=std::move(imageSettings)]() mutable {
     try {
       auto requestModel = model.contains("api_key") ? model : db_.requestModel(model);
+      if (model.value("image_generation_enabled",false)) {
+        const auto provider=imageSettings.value("provider",std::string());
+        const auto providers=db_.query("SELECT name,base_url,api_key FROM providers WHERE id=? AND enabled=1",{provider});
+        if(!providers.empty()&&!imageSettings.value("model",std::string()).empty()) {
+          services.image=imageSettings;
+          services.image["protocol"]=imageSettings.value("protocol",std::string("openai"));
+          auto base=imageSettings.value("base_url",std::string());
+          if(base.empty()) {
+            base=providers[0].at("base_url").get<std::string>();
+            while(!base.empty()&&base.back()=='/')base.pop_back();
+            for(const std::string suffix:{"/chat/completions","/responses","/messages"}) {
+              if(base.size()>=suffix.size()&&!base.compare(base.size()-suffix.size(),suffix.size(),suffix)) {
+                base.resize(base.size()-suffix.size());break;
+              }
+            }
+          }
+          services.image["base_url"]=base;
+          services.image["api_key"]=providers[0].at("api_key");
+          services.image["provider_name"]=providers[0].at("name");
+        }
+      }
+      services.approveImage=[this,approval,generation](Json detail) {
+        if(cancel_)return false;
+        detail["generation"]=generation;
+        events_.push("chat_image_approve",std::move(detail));
+        const auto deadline=ticks()+120000;
+        while(!cancel_&&*approval==0&&ticks()<deadline)
+          std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        int pending=0;
+        approval->compare_exchange_strong(pending,-1);
+        return !cancel_&&*approval==1;
+      };
       std::function<Json(const Json &)> compact;
       if (requestModel.value("web_enabled", false)) {
         auto toolSnapshot = db_.contextSnapshot(session, false, true);
@@ -2915,7 +2996,10 @@ void App::sendPrepared(Json model, Json input, const std::string &retryId,
           result["checkpoint"] = db_.commitToolCompression(session, message, result["checkpoint"], state, cancel_);
         return result;
       };
-      streamChat(requestModel, input, cancel_, events_, generation, std::move(saveCompaction));
+      std::function<Json(const Json &)> continuation;
+      if(compact)continuation=std::move(saveCompaction);
+      streamChat(requestModel, std::move(input), cancel_, events_, generation,
+        std::move(continuation),std::move(services));
     } catch (const std::exception &error) {
       events_.push("network_error", {{"generation", generation}, {"error", error.what()}});
     }
@@ -3271,6 +3355,7 @@ void App::suspend(bool value) {
   if (value) {replyCancel_=true;if(contextRegenerating_)cancelContext();editorInterrupt();}
   if (value) {
     visible_ = false;
+    if(imageApprovalModal_&&modal_==imageApprovalModal_)lv_obj_delete(modal_);
     cancelWebReader();
     if(viewerScanResult_)closeImageViewer(false);
     scanner_.eligible(false, session_);
@@ -3817,6 +3902,9 @@ void App::tick() {
           sessionInfoSession_ == session) refreshSessionInfo();
       if (saved.data.value("status", std::string()) == "complete") {
         historyDirty_=true; scheduleTitle(session, message);
+        const auto memory=saved.data.value("memory_saved",std::string());
+        if(session==session_&&view_=="chat"&&visible_&&!memory.empty())
+          replyToast(memory=="saved"?"已更新记忆":"记忆已更改或暂停，本次写入未保存");
       }
       if (message == assistant_ &&
           saved.data.value("generation", -1) == networkGeneration_) {
@@ -3946,7 +4034,7 @@ void App::tick() {
       scanEvent(e);
       continue;
     }
-    if(replyEvent(e))continue;
+    if(chatToolEvent(e)||replyEvent(e))continue;
     if (sessionInfoEvent(e)) continue;
     if(messageEvent(e))continue;
     if (e.type=="cancel_scan_review") {
@@ -4171,6 +4259,7 @@ void App::tick() {
                       : e.type == "cancelled" ? "cancelled"
                                               : "error";
         Json err = e.type == "network_error" ? e.data["error"] : Json();
+        if(e.type=="done"&&e.data.contains("memory_change"))reasoningMetadata_["_memory_change"]=e.data["memory_change"];
         persistReply(status, err);
         if (e.type == "network_error")
           notice_ = e.data.value("error", std::string("网络错误"));
@@ -4468,6 +4557,8 @@ Json App::diagnostics() const {
       {"scan_warning", scanWarningText_},
       {"scan_warning_bounds", bounds(scanWarning_ && !lv_obj_is_hidden(scanWarning_)?scanWarning_:nullptr)},
       {"scan_released", scanner_.released()},
+      {"chat_tool_confirmation",chatToolConfirmation_?bounds(chatToolConfirmation_):Json()},
+      {"image_approval_pending",imageApprovalModal_&&modal_==imageApprovalModal_},
       {"send_center_x2", send.x1 + send.x2},
       {"send_center_y2", send.y1 + send.y2},
       {"send_diameter", send.x2 - send.x1 + 1},

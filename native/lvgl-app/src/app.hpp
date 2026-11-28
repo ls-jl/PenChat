@@ -274,7 +274,7 @@ class App {
   void scanEvent(const Event &);
   void whenScannerReleased(std::function<void()>);
   RichText rich_;
-  std::string workspace_, dataDir_, view_ = "chat", session_, draft_,
+  std::string workspace_, dataDir_, plotFontPath_, view_ = "chat", session_, draft_,
                                     assistant_, output_, reasoning_, notice_;
   Json providerForm_, rows_ = Json::array();
   Json providerDraftModels_ = Json::array(), providerOriginal_ = Json::object(), modelEditOriginal_ = Json::object();
@@ -626,6 +626,13 @@ class App {
   std::string pageKey() const;
   Json pageDiagnostic() const;
   void settingsPage();
+  void chatMemoryPage();
+  void editMemory(const Json &entry);
+  void imageGenerationPage();
+  bool chatToolEvent(const Event &event);
+  std::shared_ptr<std::atomic<int>> imageApproval_;
+  lv_obj_t *imageApprovalModal_=nullptr,*chatToolConfirmation_=nullptr;
+
   void settingsRow(const std::string &id, const std::string &title,
                    const std::string &detail, int x, int y, int width,
                    std::function<void()> action, int checked = -1,

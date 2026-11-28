@@ -272,12 +272,12 @@ Json requestBody(const Json &m, Json input, bool streaming) {
   return body;
 }
 void streamChat(const Json &model, Json input, std::atomic<bool> &cancel, Events &events,
-                int generation, std::function<Json(const Json &)> compact) {
+                int generation, std::function<Json(const Json &)> compact, ChatToolServices services) {
   Json requestModel = model;
   requestModel["system_prompt"] = chatInstructions(
       model.value("system_prompt", std::string()), model.value("web_enabled", false));
-  if (requestModel.value("web_enabled", false))
-    streamToolChat(requestModel, std::move(input), cancel, events, generation, std::move(compact));
+  if (chatToolsEnabled(requestModel))
+    streamToolChat(requestModel, std::move(input), cancel, events, generation, std::move(compact), std::move(services));
   else
     streamModelRound(requestModel, std::move(input), cancel, events, generation);
 }

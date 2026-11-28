@@ -35,8 +35,7 @@ void App::startContext(bool manual, const std::string &retry, bool regenerate, J
     try {
       validateToolModel(model);
     } catch (const std::exception &e) {
-      modal("联网搜索不可用", e.what());
-      return;
+      model["web_enabled"]=false;
     }
   }
   const auto archiveChoice=model.value("_retry_archive",Json());model.erase("_retry_archive");

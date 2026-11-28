@@ -6,6 +6,7 @@ struct ApiOptions {
   bool compatible = false, streaming = true, usage = true;
   bool summary = true, replay = true, http1 = false;
   int timeout = 600;
+  size_t responseBytes = 32 * 1024 * 1024;
 };
 inline ApiOptions apiOptions(const Json &model) {
   ApiOptions out;

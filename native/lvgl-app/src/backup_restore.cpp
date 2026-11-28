@@ -1,3 +1,4 @@
+#include "chat_memory.hpp"
 #include "backup_restore.hpp"
 #include "database.hpp"
 #include "presets.hpp"
@@ -259,13 +260,28 @@ const std::map<std::string,std::string> SettingNames={
   {"reasoning_display","思考过程显示"},{"retry_archive_prompt","重试归档提示"},{"message_edit_default","消息编辑偏好"},
   {"auto_context_compression","自动压缩上下文"},{"context_compression_percent","上下文压缩阈值"},{"auto_title_enabled","自动会话标题"},{"title_model_id","会话标题模型"},
   {"http_idle_seconds","连接保留时间"},{"camera_auto_orientation","相机自动方向"},{"camera_orientation","相机方向"},
-  {"persistent_export_directory","持久化导出目录"},{"presets_enabled","会话预设开关"},{"new_chat_web","新聊天联网偏好"},{"last_web_enabled","联网开关"}
+  {"persistent_export_directory","持久化导出目录"},{"presets_enabled","会话预设开关"},{"new_chat_web","新聊天联网偏好"},{"last_web_enabled","联网开关"},
+  {"chat_memory","跨会话记忆记录"},{"chat_memory_enabled","跨会话记忆开关"},
+  {"chat_memory_notice","记忆首次确认"},{"plot_enabled","本地函数绘图"},{"image_generation","文生图设置"}
 };
 void validateSetting(const std::string &key,const Json &value){
-  const std::set<std::string> booleans={"ocr_multiline","wide_keyboard_swap","pinyin_correction","pinyin_learning","prefer_official_keyboard","quick_official_keyboard","retry_archive_prompt","auto_context_compression","auto_title_enabled","camera_auto_orientation","persistent_export_directory","presets_enabled","last_web_enabled"};
+  const std::set<std::string> booleans={"ocr_multiline","wide_keyboard_swap","pinyin_correction","pinyin_learning","prefer_official_keyboard","quick_official_keyboard","retry_archive_prompt","auto_context_compression","auto_title_enabled","camera_auto_orientation","persistent_export_directory","presets_enabled","last_web_enabled","chat_memory_enabled","chat_memory_notice","plot_enabled"};
   if(booleans.count(key))need(value.is_boolean(),"备份中的开关配置类型无效");
   const std::map<std::string,std::set<std::string>> enums={{"pinyin_chinese_layout",{"zh26","zh9"}},{"history_time_display",{"time","title","off"}},{"landscape_composer_shortcut",{"auto","manual","off"}},{"reasoning_display",{"collapsed","during","always"}},{"message_edit_default",{"ask","archive","overwrite"}},{"new_chat_web",{"on","off","recent"}}};
   if(enums.count(key))need(value.is_string()&&enums.at(key).count(value),"备份配置选项无效");
+  if(key==ChatMemoryKey)validateChatMemory(value);
+  if(key=="image_generation") {
+    need(value.is_object()&&value.size()<=6,"文生图设置格式无效");
+    for(auto it=value.begin();it!=value.end();++it) {
+      const auto &k=it.key();
+      if(k=="automatic")need(it->is_boolean(),"文生图确认设置无效");
+      else if(k=="protocol")need(*it=="openai"||*it=="gemini","文生图协议无效");
+      else if(k=="shape")need(*it=="square"||*it=="wide"||*it=="tall","文生图画幅无效");
+      else if(k=="provider"||k=="model"||k=="base_url")
+        need(it->is_string()&&it->get_ref<const std::string &>().size()<=2048,"文生图配置字段无效");
+      else need(false,"文生图配置字段无效");
+    }
+  }
   if(key=="title_model_id")need(value.is_string(),"备份标题模型配置无效");
   if(key=="http_idle_seconds")need(value.is_number_integer()&&value.get<int64_t>()>=15&&value.get<int64_t>()<=600,"备份连接保留时间无效");
   if(key=="pull_sensitivity_offset")need(value.is_number_integer()&&value.get<int64_t>()>=-25&&value.get<int64_t>()<=25,"备份手势灵敏度无效");
