@@ -1,4 +1,5 @@
 #pragma once
+#include "plot_function.hpp"
 #include "input_focus.hpp"
 #include "composer_shortcut.hpp"
 #include "chat_bottom_state.hpp"
@@ -330,8 +331,15 @@ class App {
       viewerLastTapX_ = 0, viewerLastTapY_ = 0;
   int64_t viewerLastTap_ = 0;
   bool viewerFailed_ = false, viewerScanResult_ = false;
-  void requestImageViewer(const std::string &path);
-  void openImageViewer(const std::string &path, bool scanResult = false);
+  void requestImageViewer(const std::string &path, const Json &plot = Json());
+  void openImageViewer(const std::string &path, bool scanResult = false, const Json &plot = Json());
+  std::unique_ptr<FunctionPlot> viewerPlot_;
+  std::array<bool,3> viewerPlotVisible_{{true,true,true}};
+  std::vector<lv_obj_t *> viewerPlotRows_;
+  lv_obj_t *viewerPlotOut_=nullptr,*viewerPlotIn_=nullptr,*viewerPlotReset_=nullptr;
+  void buildPlotViewer();
+  void paintPlotViewer(lv_event_t *event);
+  PlotRange plotViewerRange() const;
   void closeImageViewer(bool restore = true);
   void refreshImageViewer();
   void updateImageViewer();

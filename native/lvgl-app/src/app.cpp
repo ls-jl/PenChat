@@ -1549,10 +1549,10 @@ void App::richMessage(lv_obj_t *parent, const std::string &text, int width,
           auto h = box(parent, 0, 0, width, imageHeight,
                        theme::palette().background);
           lv_obj_set_scrollable(h, false);
-          image(
-              h, path, 0, 0, width, imageHeight,
-              [this, path] { requestImageViewer(path); }, false, true);
           const auto assetKind=asset.value("kind",std::string());
+          const auto plot=assetKind=="plot"?asset.value("plot",Json()):Json();
+          image(h, path, 0, 0, width, imageHeight,
+              [this,path,plot] {requestImageViewer(path,plot);},false,true);
           if(assetKind=="plot"||assetKind=="generated") {
             auto caption=label(parent,asset.value("title",r.text),0,0,width,UiFont::FormNote,theme::palette().muted);
             lv_label_set_long_mode(caption,LV_LABEL_LONG_MODE_DOTS);
@@ -4067,7 +4067,7 @@ void App::tick() {
     if (e.type == "image_view_request") {
       if ((view_ == "chat"||view_=="archive_chat") && visible_ && !keyboard_ && !editor_.active && !modal_ &&
           !navigationOpen_ && !imageViewer_ && e.data.value("session",std::string()) == (view_=="archive_chat"?archiveReaderId_:session_))
-        openImageViewer(e.data.value("path",std::string()));
+        openImageViewer(e.data.value("path",std::string()),false,e.data.value("plot",Json()));
       continue;
     }
     if (e.type == "image_delete_request") {

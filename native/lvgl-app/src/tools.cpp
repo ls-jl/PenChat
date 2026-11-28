@@ -329,6 +329,8 @@ Json publicWebMetadata(const Json &metadata) {
       if (std::string(key) == "web_images") {
         const auto kind=entry.value("kind",std::string());
         if(kind=="plot"||kind=="generated")item["kind"]=kind;
+        if(kind=="plot"&&entry.contains("plot")&&entry["plot"].is_object()&&entry["plot"].dump().size()<=maximumPlotSpecBytes)
+          item["plot"]=entry["plot"];
         if (entry.contains("asset_id") && entry.at("asset_id").is_string())
           item["asset"] = entry.at("asset_id");
         else if (entry.contains("asset") && entry.at("asset").is_string())
@@ -586,6 +588,10 @@ void streamToolChat(Json model, Json input, std::atomic<bool> &cancel, Events &e
       if(name=="plot_function") {
         if(plotCount>=3)throw std::runtime_error("每条回复最多绘制三幅图");
         auto picture=addPicture(renderFunctionPlot(args,cancel,services.plotFont),"plot","函数图像");
+        Json spec={{"curves",args.at("curves")}};
+        for(const char *axis:{"x_min","x_max","y_min","y_max"})
+          if(args.contains(axis))spec[axis]=args.at(axis);
+        localImages.back()["plot"]=std::move(spec);
         ++plotCount;
         return picture;
       }

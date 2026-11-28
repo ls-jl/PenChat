@@ -17,13 +17,21 @@ void viewerTexture(lv_obj_t *image,const std::shared_ptr<ImageFrame> &frame) {
   lv_image_set_src(image,&d);
 }
 }
-void App::requestImageViewer(const std::string &path) {
-  events_.push("image_view_request",{{"session",view_=="archive_chat"?archiveReaderId_:session_},{"path",path}});
+void App::requestImageViewer(const std::string &path,const Json &plot) {
+  events_.push("image_view_request",{{"session",view_=="archive_chat"?archiveReaderId_:session_},{"path",path},{"plot",plot}});
 }
-void App::openImageViewer(const std::string &path, bool scanResult) {
+void App::openImageViewer(const std::string &path,bool scanResult,const Json &plot) {
   readReset();
   readDown_=readSuppressed_=false;
   if ((!scanResult && path.empty()) || imageViewer_) return;
+  if(!scanResult&&plot.is_object()&&plot.dump().size()<=maximumPlotSpecBytes) {
+    try {
+      const std::atomic<bool> cancelled{false};
+      viewerPlot_.reset(new FunctionPlot(prepareFunctionPlot(plot,cancelled)));
+    } catch(const std::exception &) {
+      // The stored PNG remains available if plotted source data is incomplete.
+    }
+  }
   viewerScanResult_=scanResult;
   closeAttachments();resetPull();input_.cancel();touchDown_=false;
   lv_obj_stop_scroll_anim(body_);
@@ -34,6 +42,12 @@ void App::openImageViewer(const std::string &path, bool scanResult) {
   viewerFailed_=false;viewerZoom_=1;viewerPanX_=viewerPanY_=0;viewerFrame_.reset();
   imageViewer_=box(lv_screen_active(),0,0,screen_.width,screen_.height,theme::palette().sidebar);
   lv_obj_set_scrollable(imageViewer_,false);lv_obj_set_clickable(imageViewer_,true);
+  if(viewerPlot_) {
+    buildPlotViewer();
+    lv_obj_update_layout(imageViewer_);lv_obj_move_foreground(imageViewer_);
+    syncScanner();
+    return;
+  }
   viewerCanvas_=box(imageViewer_,0,0,screen_.width,screen_.height,theme::palette().sidebar);
   lv_obj_set_scrollable(viewerCanvas_,false);lv_obj_set_clickable(viewerCanvas_,false);
   viewerImage_=lv_image_create(viewerCanvas_);
@@ -68,7 +82,8 @@ void App::closeImageViewer(bool restore) {
   viewerLastTap_=0;viewerKey_.clear();
   // The image owns its descriptor/frame until its DELETE event, independently
   // of chat rebuilds and the chat thumbnail texture map.
-  lv_obj_delete(root);viewerFrame_.reset();
+  lv_obj_delete(root);viewerFrame_.reset();viewerPlot_.reset();
+  viewerPlotRows_.clear();viewerPlotOut_=viewerPlotIn_=viewerPlotReset_=nullptr;
   input_.cancel();composerTapAllowed_=false;
   if(restore&&view_=="archive_chat"&&body_){lv_obj_update_layout(body_);lv_obj_scroll_to_y(body_,viewerScroll_,LV_ANIM_OFF);paintVisible();}
   if(restore && view_=="chat" && body_) {
@@ -99,7 +114,16 @@ double App::imageViewerFit() const {
        double(lv_obj_get_height(viewerCanvas_))/viewerFrame_->height)*256))/256;
 }
 void App::updateImageViewer() {
-  if(!imageViewer_ || !viewerFrame_)return;
+  if(!imageViewer_)return;
+  if(viewerPlot_) {
+    const auto limitX=double(lv_obj_get_width(viewerCanvas_))*1000;
+    const auto limitY=double(lv_obj_get_height(viewerCanvas_))*1000;
+    viewerPanX_=std::max(-limitX,std::min(limitX,viewerPanX_));
+    viewerPanY_=std::max(-limitY,std::min(limitY,viewerPanY_));
+    lv_obj_invalidate(viewerCanvas_);
+    return;
+  }
+  if(!viewerFrame_)return;
   const int scale=std::max(1,std::min(65535,int(std::lround(imageViewerFit()*viewerZoom_*256))));
   const double width=viewerFrame_->width*double(scale)/256,height=viewerFrame_->height*double(scale)/256;
   const int vw=lv_obj_get_width(viewerCanvas_),vh=lv_obj_get_height(viewerCanvas_);
@@ -108,11 +132,11 @@ void App::updateImageViewer() {
   lv_image_set_scale(viewerImage_,scale);lv_obj_set_pos(viewerImage_,std::lround(viewerPanX_),std::lround(viewerPanY_));
 }
 void App::zoomImageViewer(double zoom,int x,int y) {
-  if(!imageViewer_ || !viewerFrame_)return;
+  if(!imageViewer_ || (!viewerFrame_&&!viewerPlot_))return;
   const int vw=lv_obj_get_width(viewerCanvas_),vh=lv_obj_get_height(viewerCanvas_);
-  const double fit=std::max(1.,std::floor(std::min(double(vw)/viewerFrame_->width,double(vh)/viewerFrame_->height)*256))/256;
+  const double fit=viewerPlot_?1.:std::max(1.,std::floor(std::min(double(vw)/viewerFrame_->width,double(vh)/viewerFrame_->height)*256))/256;
   viewerReturnAt_=0;
-  zoom=std::max(1.,std::min(std::max(1.,std::min(16.,255./fit)),zoom));
+  zoom=viewerPlot_?std::max(.125,std::min(64.,zoom)):std::max(1.,std::min(std::max(1.,std::min(16.,255./fit)),zoom));
   const double ratio=zoom/viewerZoom_;
   if (x < 0) x = vw / 2;
   if (y < 0) y = vh / 2;
@@ -124,7 +148,20 @@ Json App::imageViewerDiagnostic() const {
   Json state={{"open",imageViewer_!=nullptr}};
   if(!imageViewer_)return state;
   state["scan_result"]=viewerScanResult_;
-  state["loaded"]=bool(viewerFrame_);state["failed"]=viewerFailed_;
+  state["loaded"]=bool(viewerFrame_)||bool(viewerPlot_);state["failed"]=viewerFailed_;
+  if(viewerPlot_) {
+    auto bounds=[](lv_obj_t *object) {
+      lv_area_t area;lv_obj_get_coords(object,&area);
+      return Json::array({area.x1,area.y1,area.x2,area.y2});
+    };
+    const auto range=plotViewerRange();
+    state["plot"]={{"range",{range.x0,range.x1,range.y0,range.y1}},
+      {"zoom_in",bounds(viewerPlotIn_)},{"zoom_out",bounds(viewerPlotOut_)},{"reset",bounds(viewerPlotReset_)},
+      {"close",bounds(viewerClose_)},{"canvas",bounds(viewerCanvas_)},{"curves",Json::array()}};
+    for(size_t i=0;i<viewerPlotRows_.size();++i)
+      state["plot"]["curves"].push_back({{"visible",viewerPlotVisible_[i]},
+        {"expression",viewerPlot_->curves[i].expression},{"bounds",bounds(viewerPlotRows_[i])}});
+  }
   state["preview_visible"]=!viewerFrame_&&viewerImage_&&lv_image_get_src(viewerImage_);
   state["zoom"]=viewerZoom_;state["pan"]={viewerPanX_,viewerPanY_};
   state["frame"]=viewerFrame_?Json::array({viewerFrame_->width,viewerFrame_->height}):Json::array({0,0});

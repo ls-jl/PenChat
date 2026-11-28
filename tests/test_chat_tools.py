@@ -12,10 +12,10 @@ import threading
 import time
 import zlib
 
-from image_gestures import capture
+from image_gestures import capture, drag, pinch
 from test_lvgl_app import Native, ROOT, wait_for
 
-OUT = ROOT / '.work/chat-tools-v1/ui'
+OUT = Path(os.environ.get('PENCHAT_CHAT_TOOLS_OUT',ROOT / '.work/chat-tools-v1/ui'))
 OUT.mkdir(parents=True, exist_ok=True)
 BINARY = Path(os.environ.get('PENCHAT_TEST_BINARY', ROOT/'build/host/penchat-lvgl'))
 SCHEMA = (ROOT/'native/lvgl-app/src/schema.hpp').read_text().split('R"SQL(')[1].split(')SQL"')[0]
@@ -123,11 +123,29 @@ def reset(server,protocol,calls):
 def tools(body,protocol):
     return {((tool.get('function') or tool)['name']) for tool in body.get('tools',[])}
 
+def open_chat_image(app,h):
+    state=wait_for(lambda: d if (d:=app.diag())['chat_images'] else None)
+    for _ in range(4):
+        image=state['chat_images'][0]
+        top=max(0,state['chat_header']['reader_bounds'][1])
+        bottom=h-1 if state['composer_hidden'] else state['composer_bounds'][1]-1
+        y0,y1=max(top,image['y']),min(bottom,image['y']+image['height']-1)
+        if y1-y0>=20:
+            app.tap(image['x']+image['width']//2,(y0+y1)//2)
+            break
+        app.settings_swipe(120 if image['y']<top else -120)
+        time.sleep(.35)
+        state=app.diag()
+    else:
+        raise AssertionError('Chat image is outside the visible reader')
+    return wait_for(lambda: state if (state:=app.diag()['image_viewer']).get('loaded') else None)
+
 def test_plots(server):
     for (w,h),protocol in zip(((960,266),(640,260),(568,1210)),('chat','responses','anthropic')):
         with tempfile.TemporaryDirectory(dir=OUT) as directory:
             path=Path(directory)
-            reset(server,protocol,[('plot_function',{'curves':[{'expression':'x^2'},{'expression':'1/x'}],'x_min':-4,'x_max':4})])
+            expressions=['y=x^2','1/x','sin(x)']
+            reset(server,protocol,[('plot_function',{'curves':[{'expression':item} for item in expressions],'x_min':-4,'x_max':4})])
             fixture(path,server.server_port,protocol,'画一下函数图像')
             app=app_for(path,w,h)
             try:
@@ -140,19 +158,62 @@ def test_plots(server):
                 stored,mime,width,height=artifacts(path)[0]
                 assert (mime,width,height)==('image/png',800,480) and Path(stored).is_file()
                 capture(app,OUT/f'plot-{w}.png')
-                image=wait_for(lambda:next((item for item in app.diag()['chat_images']
-                    if item['y']>=0 and item['y']+item['height']<=h),None))
-                app.tap(image['x']+image['width']//2,image['y']+image['height']//2)
-                wait_for(lambda:app.diag()['image_viewer']['loaded'])
-                assert app.diag()['image_viewer']['frame']==[800,480]
+                graph=open_chat_image(app,h)['plot']
+                plot=lambda:app.diag()['image_viewer']['plot']
+                assert [curve['expression'] for curve in graph['curves']]==expressions
+                assert all(curve['visible'] for curve in graph['curves'])
+                x0,y0,x1,y1=graph['canvas']
+                xmin,xmax,ymin,ymax=graph['range']
+                assert abs((xmax-xmin)/(x1-x0)-(ymax-ymin)/(y1-y0))<1e-6
                 capture(app,OUT/f'plot-viewer-{w}.png')
+                app.tap(*center(graph['curves'][1]['bounds']))
+                wait_for(lambda:not plot()['curves'][1]['visible'])
+                app.tap(*center(graph['zoom_in']))
+                zoomed=wait_for(lambda: r if (r:=plot()['range'])!=graph['range'] else None)
+                assert zoomed[1]-zoomed[0]<xmax-xmin
+                assert abs(sum(zoomed[:2])-xmin-xmax)<.25
+                drag(app,*center(graph['canvas']),40,14)
+                shifted=plot()['range']
+                assert shifted[0]<zoomed[0] and shifted[2]>zoomed[2]
+                pinch(app,*center(graph['canvas']),distance=56,scale=1.5)
+                assert plot()['range'][1]-plot()['range'][0]<shifted[1]-shifted[0]
+                app.tap(*center(graph['reset']))
+                wait_for(lambda:plot()['range']==graph['range'])
+                assert not plot()['curves'][1]['visible']
+                app.tap(*center(graph['curves'][1]['bounds']))
+                wait_for(lambda:plot()['curves'][1]['visible'])
+                app.tap(*center(graph['close']))
+                wait_for(lambda:not app.diag()['image_viewer']['open'])
             finally:
                 app.close()
+            settings(path,{'theme_mode':'light','ui_scale_percent':150 if w==640 else 100})
             app=app_for(path,w,h)
             try:
                 assert len(artifacts(path))==1 and 'penchat-image:' in done(app)[2]
+                restored=open_chat_image(app,h)['plot']
+                assert [curve['expression'] for curve in restored['curves']]==expressions
+                if w==640:
+                    x0,y0,x1,y1=restored['curves'][0]['bounds']
+                    drag(app,(x0+x1)//2,min(y1+60,h-35),0,-80)
+                    curve=app.diag()['image_viewer']['plot']['curves'][2]
+                    assert 0<center(curve['bounds'])[1]<h
+                    app.tap(*center(curve['bounds']))
+                    wait_for(lambda:not app.diag()['image_viewer']['plot']['curves'][2]['visible'])
+                else:
+                    assert restored['range']==graph['range']
+                capture(app,OUT/f'plot-viewer-light-{w}.png')
             finally:
                 app.close()
+            if w==960:
+                with sqlite3.connect(path/'penchat.db') as db:
+                    db.execute("""update chat_messages set metadata_json=
+                        json_remove(metadata_json,'$.web_images[0].plot') where role='assistant'""")
+                app=app_for(path,w,h)
+                try:
+                    fallback=open_chat_image(app,h)
+                    assert 'plot' not in fallback and fallback['frame']==[800,480]
+                finally:
+                    app.close()
 
 def image_settings(server,protocol,automatic=False):
     return {'provider':'img','protocol':protocol,'model':'image-fixture','shape':'wide',

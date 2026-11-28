@@ -64,7 +64,7 @@ bool App::imageTouch(const Json &m) {
   if(g.mode==-1){if(!count)finishImageGesture();return true;}
   if(!count) {
     const int mode=g.mode;
-    if(viewer && mode==1 && !g.multi && viewerDistance_<=uiMetrics_.gestures().tapSquared() && viewerFrame_) {
+    if(viewer && mode==1 && !g.multi && viewerDistance_<=uiMetrics_.gestures().tapSquared() && (viewerFrame_||viewerPlot_)) {
       const auto now=ticks();
       const int x=viewerLastX_,y=viewerLastY_;
       if(viewerLastTap_ && now-viewerLastTap_<350 && std::abs(x-viewerLastTapX_)<uiMetrics_.dp(24) && std::abs(y-viewerLastTapY_)<uiMetrics_.dp(24))
@@ -83,7 +83,7 @@ bool App::imageTouch(const Json &m) {
     if(viewer && viewerClose_) {lv_area_t close;lv_obj_get_coords(viewerClose_,&close);if(inside(p.x,p.y,close))controls=true;}
     p.x-=area.x1;p.y-=area.y1;
   }
-  if((viewer&&!viewerFrame_) || (!viewer&&!cropLoaded_)) {
+  if((viewer&&!viewerFrame_&&!viewerPlot_) || (!viewer&&!cropLoaded_)) {
     if(!controls){input_.cancel();g.mode=-1;return true;}
     return false;
   }
@@ -105,8 +105,8 @@ bool App::imageTouch(const Json &m) {
       g.first=points[0].id;g.second=points[1].id;g.count=2;
       return true;
     }
-    const double maximum=std::max(1.,std::min(16.,255./(viewer?imageViewerFit():cropBaseScale_)));
-    const double zoom=std::max(viewer?.75:1.,std::min(maximum,g.zoom*std::max(minimumPinchDistanceLogical,distance)/g.distance));
+    const double maximum=viewerPlot_?64.:std::max(1.,std::min(16.,255./(viewer?imageViewerFit():cropBaseScale_)));
+    const double zoom=std::max(viewerPlot_?.125:viewer?.75:1.,std::min(maximum,g.zoom*std::max(minimumPinchDistanceLogical,distance)/g.distance));
     const double ratio=zoom/g.zoom;
     if(viewer){viewerZoom_=zoom;viewerPanX_=x-(g.x-g.panX)*ratio;viewerPanY_=y-(g.y-g.panY)*ratio;updateImageViewer();}
     else {cropZoom_=zoom;cropPanX_=x-(g.x-g.panX)*ratio;cropPanY_=y-(g.y-g.panY)*ratio;updateCrop();}

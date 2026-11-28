@@ -145,7 +145,6 @@ public:
     return std::move(result_);
   }
 };
-struct Curve { std::string legend; Expression expression; };
 void selectPlotFont(cairo_t *cr,const std::string &path) {
   if(!path.empty()) {
     struct Font {
@@ -170,48 +169,42 @@ void selectPlotFont(cairo_t *cr,const std::string &path) {
   }
   cairo_select_font_face(cr,"Sans",CAIRO_FONT_SLANT_NORMAL,CAIRO_FONT_WEIGHT_NORMAL);
 }
-double tickStep(double span) {
-  const double target=span/7, base=std::pow(10.,std::floor(std::log10(target)));
+}
+double plotTickStep(double span, int divisions) {
+  const double target=span/divisions, base=std::pow(10.,std::floor(std::log10(target)));
   const double ratio=target/base;
   return base*(ratio<=1?1:ratio<=2?2:ratio<=5?5:10);
-}
-
 }
 
 double evaluatePlotExpression(const std::string &expression,double x) {
   return Parser(expression).parse()(x);
 }
-std::string renderFunctionPlot(const Json &args,std::atomic<bool> &cancel,const std::string &fontPath) {
+FunctionPlot prepareFunctionPlot(const Json &args,const std::atomic<bool> &cancel) {
   const auto &lines=args.at("curves");
   if(!lines.is_array()||lines.empty()||lines.size()>3)throw std::runtime_error("请选择 1 至 3 条函数");
-  std::vector<Curve> curves;
+  FunctionPlot plot{};
   for(const auto &entry:lines) {
-    if(!entry.is_object()||entry.size()>2||!entry.contains("expression"))
+    if(!entry.is_object()||entry.size()>2||!entry.contains("expression")||
+       (entry.size()==2&&!entry.contains("name")))
       throw std::runtime_error("每条曲线需要 expression，可选 name");
     const auto expression=entry.at("expression").get<std::string>();
     const auto name=entry.value("name",std::string());
     if(name.size()>96)throw std::runtime_error("曲线名称过长");
-    if(!name.empty()&&entry.size()!=2)throw std::runtime_error("曲线名称无效");
-    if(entry.size()==2&&!entry.contains("name"))throw std::runtime_error("曲线包含未知参数");
-    curves.push_back({(name.empty()?"":name+"  ")+expression,Parser(expression).parse()});
+    plot.curves.push_back({expression,name,[code=Parser(expression).parse()](double x){return code(x);}});
   }
-  const auto range=[](double low,double high) {
+  const auto valid=[](double low,double high) {
     return std::isfinite(low)&&std::isfinite(high)&&std::fabs(low)<=1e9&&std::fabs(high)<=1e9&&high-low>=1e-8;
   };
   const auto x0=args.value("x_min",-10.0),x1=args.value("x_max",10.0);
-  if(!range(x0,x1))throw std::runtime_error("横轴范围无效");
+  if(!valid(x0,x1))throw std::runtime_error("横轴范围无效");
   constexpr int Samples=1536;
-  std::vector<std::vector<double>> values;
   std::vector<double> finite;
-  for(const auto &curve:curves) {
-    std::vector<double> row;
+  for(const auto &curve:plot.curves) {
     for(int i=0;i<=Samples;++i) {
       if(i%64==0&&cancel)throw std::runtime_error("绘图已取消");
-      const auto y=curve.expression(x0+(x1-x0)*i/Samples);
-      row.push_back(y);
+      const auto y=curve.evaluate(x0+(x1-x0)*i/Samples);
       if(std::isfinite(y)&&std::fabs(y)<=1e9)finite.push_back(y);
     }
-    values.push_back(std::move(row));
   }
   if(finite.empty())throw std::runtime_error("指定范围内没有可绘制的函数值");
   std::sort(finite.begin(),finite.end());
@@ -219,8 +212,34 @@ std::string renderFunctionPlot(const Json &args,std::atomic<bool> &cancel,const 
   const double pad=std::max({(high-low)*.1,std::max(std::fabs(low),std::fabs(high))*1e-8,1e-6});
   if(high-low<1e-8){low-=1;high+=1;}
   const auto y0=args.value("y_min",std::max(-1e9,low-pad)),y1=args.value("y_max",std::min(1e9,high+pad));
-  if(!range(y0,y1))throw std::runtime_error("纵轴范围无效");
-
+  if(!valid(y0,y1))throw std::runtime_error("纵轴范围无效");
+  plot.range={x0,x1,y0,y1};
+  return plot;
+}
+void visitPlotSegments(const PlotCurve &curve,const PlotRange &range,int samples,
+                       const std::function<void(double,double,double,double)> &visit) {
+  const auto ymax=range.y1,ymin=range.y0,span=ymax-ymin;
+  const auto step=(range.x1-range.x0)/samples;
+  auto left=range.x0,a=curve.evaluate(left);
+  for(int i=1;i<=samples;++i) {
+    const auto right=range.x0+step*i,b=curve.evaluate(right);
+    if(std::isfinite(a)&&std::isfinite(b)&&std::fabs(b-a)<=span*.7&&
+       std::max(a,b)>=ymin&&std::min(a,b)<=ymax) {
+      const auto middle=curve.evaluate((left+right)/2);
+      if(std::isfinite(middle)&&std::fabs(middle-(a+b)/2)<=span*.16) {
+        auto clip=[&](double x,double y) {
+          const auto edge=std::max(ymin,std::min(ymax,y));
+          return y==edge?x:left+(right-left)*(edge-a)/(b-a);
+        };
+        visit(clip(left,a),std::max(ymin,std::min(ymax,a)),clip(right,b),std::max(ymin,std::min(ymax,b)));
+      }
+    }
+    left=right;a=b;
+  }
+}
+std::string renderFunctionPlot(const Json &args,std::atomic<bool> &cancel,const std::string &fontPath) {
+  const auto plot=prepareFunctionPlot(args,cancel);
+  const auto x0=plot.range.x0,x1=plot.range.x1,y0=plot.range.y0,y1=plot.range.y1;
   constexpr int W=800,H=480,L=92,T=22,R=774,B=360;
   std::unique_ptr<cairo_surface_t,decltype(&cairo_surface_destroy)> surface(
     cairo_image_surface_create(CAIRO_FORMAT_RGB24,W,H),cairo_surface_destroy);
@@ -240,7 +259,7 @@ std::string renderFunctionPlot(const Json &args,std::atomic<bool> &cancel,const 
   selectPlotFont(cr,fontPath);
   cairo_set_font_size(cr,15);cairo_set_line_width(cr,1);
   for(bool horizontal:{true,false}) {
-    const auto lo=horizontal?x0:y0,hi=horizontal?x1:y1,step=tickStep(hi-lo);
+    const auto lo=horizontal?x0:y0,hi=horizontal?x1:y1,step=plotTickStep(hi-lo,7);
     for(int i=0;i<12;++i) {
       const auto tick=(std::ceil(lo/step)+i)*step;
       if(tick>hi)break;
@@ -257,24 +276,19 @@ std::string renderFunctionPlot(const Json &args,std::atomic<bool> &cancel,const 
   if(y0<0&&y1>0)line(L,py(0),R,py(0));
   caption(R-10,B+43,"x");caption(L-18,T-4,"y");
   const double shades[][3]={{.04,.31,.77},{.75,.08,.21},{.03,.47,.27}};
-  for(size_t n=0;n<values.size();++n) {
+  for(size_t n=0;n<plot.curves.size();++n) {
     cairo_save(cr);cairo_rectangle(cr,L,T,R-L,B-T);cairo_clip(cr);
     color(shades[n][0],shades[n][1],shades[n][2]);cairo_set_line_width(cr,2.5);
-    for(int i=1;i<=Samples;++i) {
-      const auto a=values[n][i-1],b=values[n][i];
-      if(!std::isfinite(a)||!std::isfinite(b)||std::fabs(b-a)>(y1-y0)*.7)continue;
-      const auto xa=x0+(x1-x0)*(i-1)/Samples,xb=x0+(x1-x0)*i/Samples;
-      const auto middle=curves[n].expression((xa+xb)/2);
-      if(!std::isfinite(middle)||std::fabs(middle-(a+b)/2)>(y1-y0)*.16)continue;
-      const auto clipY=[&](double v){return py(std::max(y0-2*(y1-y0),std::min(y1+2*(y1-y0),v)));};
-      line(px(xa),clipY(a),px(xb),clipY(b));
-    }
+    visitPlotSegments(plot.curves[n],plot.range,1536,[&](double xa,double ya,double xb,double yb){
+      line(px(xa),py(ya),px(xb),py(yb));
+    });
     cairo_restore(cr);
     color(shades[n][0],shades[n][1],shades[n][2]);
     const int y=B+52+int(n)*20;
     cairo_set_line_width(cr,3);line(L,y-5,L+20,y-5);
     cairo_save(cr);cairo_rectangle(cr,L+28,y-17,R-L-28,20);cairo_clip(cr);
-    caption(L+28,y,curves[n].legend);
+    const auto &curve=plot.curves[n];
+    caption(L+28,y,curve.name.empty()?curve.expression:curve.name+"  "+curve.expression);
     cairo_restore(cr);
   }
   if(cancel)throw std::runtime_error("绘图已取消");
