@@ -47,7 +47,28 @@ int main(){
   assert(rk["device_tree"]["sysfs"]["compatible"]["values"]==
     penchat::Json::array({"vendor,p5","rockchip,rk3562"}));
 
-  write(primary+"/model","RK3562");
+  const char p5List[]="rockchip,rk3566-almond-v2\0rockchip,rk3566\0";
+  write(primary+"/compatible",std::string(p5List,sizeof(p5List)-1));
+  write(primary+"/model","Rockchip RK3566 Youdao Almond V2 Board");
+  write(fallback+"/compatible",std::string(p5List,sizeof(p5List)-1));
+  auto p5=probe();
+  assert(p5["compatible"]==true && p5["platform"]=="rk3562" && p5["soc"]=="rk3566");
+  assert(p5["device_tree"]["source"]=="proc" && p5["device_tree"]["sysfs"]["model"]["status"]=="open_failed");
+  assert(p5["device_tree"]["sysfs"]["compatible"]["status"]=="read");
+  write(primary+"/compatible","rockchip,rk3588s");
+  write(fallback+"/compatible","rockchip,rk3588s");
+  auto newer=probe();
+  assert(newer["compatible"]==true && newer["soc"]=="rk3588s");
+  write(primary+"/compatible","rockchip,reference-board");
+  write(primary+"/model","Rockchip Reference Board");
+  unlink((fallback+"/compatible").c_str());
+  auto familyOnly=probe();
+  assert(familyOnly["compatible"]==true && familyOnly["soc"]=="");
+  write(primary+"/compatible","unrelated,rockchip");
+  write(primary+"/model","Vendor RK35660 Fake");
+  assert(probe()["failure"]=="unsupported_hardware");
+  write(primary+"/compatible","rockchip,rk3399");
+  write(primary+"/model","Rockchip RK3399 Reference Board");
   write(fallback+"/compatible","cvitek,cv1826");
   auto ambiguous=probe();
   assert(ambiguous["failure"]=="unsupported_hardware" && ambiguous["hardware_family"]=="ambiguous");

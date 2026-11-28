@@ -271,6 +271,8 @@ export default {
       this._starting = true
       this._startupPhase = 'bootstrap'
       this._startupStage = ''
+      this._candidateTouchOpened = false
+      this._candidateReported = false
       clearInterval(this._rescuePoll);this._rescuePoll=null;this.rescueOpen=false
       if (this.stopOcr() === false) {
         this._starting = false; this.fail('系统扫描资源尚未释放，请重试'); return
@@ -297,7 +299,13 @@ export default {
       try {
         this.rescueEnv=rescue.bootstrap()
         if(this.rescueEnv.screen)this.applyNativeScreen(this.rescueEnv.screen)
-        if(!this.rescueEnv.compatible)throw new Error('当前包与设备不匹配，或主程序不可用。')
+        if(!this.rescueEnv.compatible) {
+          const tree=this.rescueEnv.device_tree
+          const message=this.rescueEnv.failure==='unsupported_hardware'
+            ? tree && tree.family==='ambiguous' ? '设备树的硬件身份存在冲突，请使用版本回退。' : '未能从设备树确认硬件家族，请使用版本回退。'
+            : '当前包与设备不匹配，或主程序不可用。'
+          throw new Error(message)
+        }
         if(this.rescueEnv.y08_candidate) {
           this._surfaceObservation=await this.observeFieldSurface(generation)
           if(this._disposed||this._generation!==generation)return
@@ -334,6 +342,14 @@ export default {
       } catch (err) { if(!this._disposed)this.fail(err && err.message ? err.message : String(err)) }
       finally { this._starting = false }
     },
+    reportReadyCandidate() {
+      if(this._candidateReported || !this.nativeReady || !this._candidateTouchOpened ||
+         !(this.rescueEnv.rockchip_candidate || this.rescueEnv.y08_candidate))return
+      try {
+        rescue.report({code:'candidate_ready',startup_stage:'first_frame_presented'})
+        this._candidateReported=true
+      } catch (_) {}
+    },
     poll() {
       if(this._disposed||this._openingRescue||this._generation!==generationSeed)return
       try {
@@ -350,9 +366,10 @@ export default {
           }
           else if (event.type === 'appearance') this.applyAppearance(event)
           else if (event.type === 'startup') { if(event.display)this._displayInfo=event.display; if(event.startup_stage)this._startupStage=event.startup_stage; this.startupText = ({ display: '正在准备显示…', data: '正在读取数据…', interface: '正在准备页面…', frame: '正在显示页面…' })[event.stage] || '正在打开…' }
-          else if (event.type === 'ready') { this.nativeReady = true; this._startupStage='first_frame_presented'; this.syncWindowFocus(true); this.syncInputFocus(true); clearTimeout(this._readyTimer); this._readyTimer = null; if(this._returnBackupResult){this.send('backup.return',this._returnBackupResult);this._returnBackupResult=null} if(this._returnToUpdate){this._returnToUpdate=false;this.send('update.open')} if (this._pendingUpdateResult) { this.send('update.install.result', this._pendingUpdateResult); this._pendingUpdateResult = null } }
-          else if(event.type==='touch.opened' && this.nativeReady && this.rescueEnv.y08_candidate) {
-            try {rescue.report({code:'candidate_ready', startup_stage:'first_frame_presented'})}catch(_){}
+          else if (event.type === 'ready') { this.nativeReady = true; this._startupStage='first_frame_presented'; this.syncWindowFocus(true); this.syncInputFocus(true); clearTimeout(this._readyTimer); this._readyTimer = null; if(this._returnBackupResult){this.send('backup.return',this._returnBackupResult);this._returnBackupResult=null} if(this._returnToUpdate){this._returnToUpdate=false;this.send('update.open')} if (this._pendingUpdateResult) { this.send('update.install.result', this._pendingUpdateResult); this._pendingUpdateResult = null };this.reportReadyCandidate() }
+          else if(event.type==='touch.opened') {
+            this._candidateTouchOpened=true
+            this.reportReadyCandidate()
           }
           else if (event.type === 'field.error' && this.rescueEnv.payload && this.rescueEnv.payload.independent_reporter) {
             try { rescue.report(Object.assign({}, event, {code:'runtime'})) } catch (_) {}
@@ -966,6 +983,7 @@ export default {
           if (category && status.startup_stage) completedStage = status.startup_stage
         } catch (_) {}
       }
+      if (!category && failureCode === 'unsupported_hardware') category = 'hardware_identity'
       if (!category && failureCode === 'module') category = 'runtime_load'
       if (!category && failureCode === 'timeout') category = this._startupStage === 'interface_initialized' ? 'first_frame_timeout' : 'startup_timeout'
       this._failureReport = {code:failureCode,startup_stage:completedStage,startup_failure:category}

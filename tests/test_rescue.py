@@ -223,6 +223,25 @@ class Tests(unittest.TestCase):
   self.assertEqual(payload['startup_diagnostics']['device_tree'],tree)
   self.assertEqual(payload['startup_diagnostics']['native_startup'],[])
   self.assertNotIn('pid',payload['rescue'])
+ def test_tagged_rk_ready_preserves_actual_soc_and_current_startup(self):
+  self.probe.close()
+  tag='01234567-89ab-4def-8012-3456789abcde'
+  fixture=dict(platform='rk3562',hardware_family='rockchip',host_abi='aarch64',compatible=True,
+   soc='rk3566',device_tree=dict(source='proc',family='rockchip'),
+   payload=dict(platform='rk3562',extended_startup_diagnostics=True,test_run=tag))
+  self.probe=Probe(self.root,self.url,startup_fixture=fixture)
+  (self.probe.data/'last-exit.json').write_text('{"pid":5678,"status":139}')
+  (self.probe.data/'lvgl-runtime.log').write_text('NATIVE_STARTUP stage=presented elapsed_ms=400\nTOUCH_READY\n')
+  self.probe.cmd('report',code='candidate_ready',startup_stage='first_frame_presented')
+  self.probe.wait(lambda s:s['report']['status']=='sent')
+  payload=Server.posts[-1][0]
+  self.assertEqual(payload['type'],'candidate_ready')
+  self.assertEqual(payload['rescue']['test_run'],tag)
+  self.assertEqual(payload['rescue']['soc'],'rk3566')
+  self.assertNotIn('pid',payload['rescue'])
+  self.assertEqual(payload['startup_diagnostics']['native_startup'],[dict(stage='presented',elapsed_ms=400)])
+  self.assertEqual(payload['startup_diagnostics']['device_tree']['source'],'proc')
+  self.assertTrue(payload['startup_diagnostics']['touch_opened'])
  def test_wrong_support_library_cannot_be_forced(self):
   wrong=bytearray(64);wrong[:6]=b'\x7fELF\x01\x01';wrong[18]=40;wrong[37]=4
   _,sha,_=self.release(extra=('assets/scanner/lib/injected.so',wrong));self.listed();self.assertEqual(self.prepared(sha,force=True)['status'],'error')

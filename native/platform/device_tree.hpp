@@ -57,20 +57,23 @@ inline DeviceTree probeDeviceTree(const std::string &primaryModel, const std::st
   const auto primary = identify(probe.primary.model.value, probe.primary.compatible.value);
   probe.identity = primary;
   if (primary.family != Family::Unknown) probe.source = "proc";
-  if (alternateRoot.empty() || primary.family == Family::Ambiguous ||
-      (primary.family != Family::Unknown && probe.primary.model.present() && probe.primary.compatible.present()))
-    return probe;
+  if (alternateRoot.empty()) return probe;
 
   probe.alternate = readTree(alternateRoot + "/model");
   const auto fallback = identify(probe.alternate.model.value, probe.alternate.compatible.value);
-  if (fallback.family == Family::Unknown) return probe;
-  if (primary.family == Family::Unknown) {
-    probe.identity = fallback;
+  probe.identity = mergeIdentity(primary, fallback);
+  if (probe.identity.family == Family::Ambiguous) {
+    probe.source = primary.family == Family::Ambiguous || fallback.family == Family::Ambiguous
+      ? "ambiguous" : "conflict";
+  } else if (fallback.family != Family::Unknown &&
+             (primary.family == Family::Unknown || (primary.soc.empty() && !fallback.soc.empty()))) {
     probe.source = "sysfs";
-  } else if (primary.family != fallback.family) {
-    probe.identity = {Family::Ambiguous, {}};
-    probe.source = "conflict";
   }
+  return probe;
+}
+
+inline const DeviceTree &systemDeviceTree() {
+  static const auto probe = probeDeviceTree("/proc/device-tree/model", "/sys/firmware/devicetree/base");
   return probe;
 }
 } }

@@ -1,3 +1,4 @@
+#include "device_profile.h"
 #include "app.hpp"
 #include "menu_action.hpp"
 #include "attachment_layout.hpp"
@@ -55,7 +56,8 @@ void App::toggleAttachments() {
   lv_obj_set_style_bg_opa(attachments_, LV_OPA_50, 0);
   lv_obj_set_scrollable(attachments_, false);
   menuAction(attachments_, [this] { closeAttachments(); });
-  std::vector<std::string> names{"拍照", "相册", "模型", "推理强度"};
+  const bool photoAvailable=camera::deviceCapabilities().photoCamera;
+  std::vector<std::string> names{photoAvailable?"拍照":"拍照 · 不可用", "相册", "模型", "推理强度"};
   std::vector<std::string> icons{"camera", "album", "settings", "gauge"};
   std::vector<std::string> ids{"camera", "album", "models", "effort", "compress", "summary"};
   names.push_back("压缩上下文（计算中）");
@@ -90,7 +92,7 @@ void App::toggleAttachments() {
   lv_obj_set_scroll_elastic(menu,false);lv_obj_set_scroll_momentum(menu,false);
   for (int i = 0; i < int(names.size()); ++i) {
     const auto actionId = ids[i];
-    std::function<void()> action = [this, actionId] {
+    std::function<void()> action = [this, actionId, photoAvailable] {
       if (actionId == "session_info") {
         if(!finishChatEditorForNavigation())return;
         openSessionInfo();
@@ -107,6 +109,11 @@ void App::toggleAttachments() {
         return;
       }
       if (actionId == "camera") {
+        if (!photoAvailable) {
+          closeAttachments();
+          modal("独立拍照不可用","此设备尚无已验证的相机路径，可以从相册选择图片。");
+          return;
+        }
         if(!finishChatEditorForNavigation())return;show("camera");
       }
       else if (actionId == "album") {

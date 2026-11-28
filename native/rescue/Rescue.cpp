@@ -72,6 +72,18 @@ bool leaf(const std::string &s) {
   return !s.empty()&&s!="."&&s!=".."&&s.size()<240&&s.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")==std::string::npos;
 }
 bool hash(const std::string &s){return s.size()==64&&s.find_first_not_of("0123456789abcdef")==std::string::npos;}
+bool extendedFieldBuild(const Json &payload) {
+  if(!payload.is_object() || payload.value("extended_startup_diagnostics",Json())!=true)
+    return false;
+  const auto test=payload.value("test_run",Json());
+  return test.is_string() && test.get_ref<const std::string &>().size()==36 &&
+    test.get_ref<const std::string &>().find_first_not_of("0123456789abcdef-")==std::string::npos;
+}
+bool rockchipFieldCandidate(const Json &env) {
+  return env.value("compatible",Json())==true && env.value("platform",Json())=="rk3562" &&
+    env.value("hardware_family",Json())=="rockchip" && env.value("host_abi",Json())=="aarch64" &&
+    extendedFieldBuild(env.value("payload",Json()));
+}
 Json startupDetails(const Json &failure) {
   static const std::set<std::string> stages{
     "runtime_loaded", "child_started", "screen_configured", "firmware_verified", "display_initialized",
@@ -383,7 +395,8 @@ Json environment(const std::string &workspace,const std::string &modelPath,const
   Json env={{"platform",""},{"abi_bits",sizeof(void*)*8},{"version",PENCHAT_VERSION},{"appid",PENCHAT_APP_ID},{"compatible",false},{"catalog_compatible",false},{"failure","unsupported_hardware"}};
   const std::string fallback=alternateTree.empty() && modelPath=="/proc/device-tree/model" ?
     "/sys/firmware/devicetree/base" : alternateTree;
-  const auto tree=platform::probeDeviceTree(modelPath,fallback);
+  const auto tree=modelPath=="/proc/device-tree/model"&&alternateTree.empty() ?
+    platform::systemDeviceTree():platform::probeDeviceTree(modelPath,fallback);
   const auto &raw=std::string(tree.source)=="sysfs"?tree.alternate:tree.primary;
   auto board=raw.model.value+raw.compatible.value;
   std::transform(board.begin(),board.end(),board.begin(),[](unsigned char c){return char(std::tolower(c));});
@@ -405,6 +418,12 @@ Json environment(const std::string &workspace,const std::string &modelPath,const
   }catch(...){env["screen"]=nullptr;env["failure"]="screen_configuration";}
   auto payload=readJson(join(workspace,"assets/rescue/payload.json"));env["payload"]=payload;
   if(platform.empty())return env;
+#ifdef PENCHAT_NATIVE_DEVICE
+  const auto host=env.value("host_abi",std::string());
+  const bool abiMatches=env.value("catalog_compatible",false)&&
+    host==(platform=="rk3562"?"aarch64":"armhf");
+  env["catalog_compatible"]=abiMatches;
+#endif
   if(!env["catalog_compatible"].get<bool>()){env["failure"]="unsupported_host_abi";return env;}
   if(!payload.is_object()||!payload.value("platform",Json()).is_string()){env["failure"]="payload_metadata";return env;}
   if(payload.value("platform",std::string())!=platform||(platform=="rk3562"?64:32)!=int(sizeof(void*)*8)){env["failure"]="architecture_mismatch";return env;}
@@ -546,6 +565,7 @@ struct Service::Impl {
 #endif
     try {privateDir(root);privateDir(join(root,"reports"));}
     catch(...){published["storage_error"]="版本回退存储不可写，请检查可用空间和权限";}
+    env["rockchip_candidate"]=rockchipFieldCandidate(env);
     const auto payload=env.value("payload",Json());
     if(payload.is_object() && payload.value("independent_reporter",false) &&
        payload.value("extended_startup_diagnostics",false) && env.value("platform",std::string())=="cv1826-s" &&
@@ -726,7 +746,7 @@ struct Service::Impl {
         const bool beforeChild = code=="unsupported_hardware" || category=="display_source_layout" || feature || category == "runtime_load" || category == "hardware_identity" ||
           category == "display_firmware" || category == "native_elf" || stage == "runtime_loaded" ||
           stage == "firmware_verified";
-        const auto exit = beforeChild ? Json() : readJson(join(data,"last-exit.json"));
+        const auto exit = beforeChild || code=="candidate_ready" ? Json() : readJson(join(data,"last-exit.json"));
         Json signature=Json::object();
         for(const char *key:{"status","signal"})if(exit.is_object()&&exit.contains(key)&&exit[key].is_number_integer())signature[key]=exit[key];
         if (!hash(resumed)) {
@@ -744,11 +764,12 @@ struct Service::Impl {
           if (hash(falcon)) details["falcon_sha256"] = falcon;
         }
         const auto buildPayload = env.value("payload",Json());
-        const auto extendedFlag = buildPayload.is_object() ? buildPayload.value("extended_startup_diagnostics",Json()) : Json();
         const auto buildTest = buildPayload.is_object() ? buildPayload.value("test_run",std::string()) : std::string();
         const bool tagged = buildTest.size()==36 && buildTest.find_first_not_of("0123456789abcdef-")==std::string::npos;
-        const bool extended = tagged && extendedFlag.is_boolean() && extendedFlag.get<bool>();
-        if(code=="candidate_ready" && (!extended||!platform::y08DisplayCandidate(details.value("falcon_sha256",std::string()),details.value("host_abi",std::string())))) {
+        const bool extended = extendedFieldBuild(buildPayload);
+        const bool rkReady=env.value("rockchip_candidate",false) && stage=="first_frame_presented";
+        if(code=="candidate_ready" && (!extended || (!rkReady &&
+           !platform::y08DisplayCandidate(details.value("falcon_sha256",std::string()),details.value("host_abi",std::string()))))) {
           std::lock_guard<std::mutex> lock(mutex);reportBusy=false;continue;
         }
         const auto deviceTree = extended && buildPayload.value("platform",Json())=="rk3562" ?
