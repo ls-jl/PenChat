@@ -48,6 +48,36 @@ def editor(app):
 def clear_selection(app):
     s=app.diag();app.tap(s['width']-4,s['height']//2);time.sleep(.08)
 
+def reopen_after_message_copy(width,height):
+    with tempfile.TemporaryDirectory(prefix='penchat-copy-reopen-') as tmp:
+        folder=pathlib.Path(tmp);fixture(folder);ui.port=1
+        app=ui.Native(BINARY,folder,official_adapter=False,screen={'width':width,'height':height})
+        try:
+            bounds_tap(app,app.diag()['composer_text_bounds'])
+            ui.wait_for(lambda:editor(app)['active'])
+            app.editor_action('done')
+            ui.wait_for(lambda:not editor(app)['active'])
+            before=app.diag()
+            user=before['message_interactions']['bubbles']['u']
+            app.long_press((user[0]+user[2])//2,(user[1]+user[3])//2)
+            ui.wait_for(lambda:bool(app.diag()['message_interactions']['actions']))
+            bounds_tap(app,app.diag()['message_interactions']['actions']['copy'])
+            ui.wait_for(lambda:ro(app)['clipboard_bytes']==len('Question word'))
+            after=app.diag()
+            assert not after['modal'] and after['session']==before['session']
+            assert after['scroll_y']==before['scroll_y'] and after['draft_length']==before['draft_length']
+            bounds_tap(app,after['composer_text_bounds'])
+            assert editor(app)['active'],f'{width}x{height}: copied text but could not reopen the keyboard'
+            ui.wait_for(lambda:not app.diag().get('surface_motion',False))
+            e=editor(app);b=e['text_bounds'];space=e['coordinate_space']
+            app.tap(round((b[0]+5)*width/space['width']),round((b[1]+8)*height/space['height']))
+            ui.wait_for(lambda:editor(app)['menu'])
+            app.editor_action('paste')
+            assert editor(app)['length']==len('Question word')
+            app.editor_action('done')
+            ui.wait_for(lambda:app.diag()['draft_length']==len('Question word'))
+        finally:app.close()
+
 def run(width,height):
     with tempfile.TemporaryDirectory(prefix='penchat-select-') as tmp:
         folder=pathlib.Path(tmp);fixture(folder);ui.port=1
@@ -227,6 +257,8 @@ def streaming_selection():
         finally:Stream.commands.put(('cut',''));app.close();server.shutdown()
 
 if __name__=='__main__':
+    for size in [(960,266),(640,260),(568,1210)]:reopen_after_message_copy(*size)
+    print('Message menu copy restores the keyboard entry in all three layouts',flush=True)
     for size in [(960,266),(640,360),(568,1210)]:run(*size)
     rich_and_lifecycle()
     streaming_selection()
