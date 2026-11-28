@@ -8,12 +8,12 @@
     "THIRD_PARTY_NOTICES.txt": "5a19e179cee6b3e29438d84a5fa0bb7c93fffc60157f2b2b11c6e11b357aba3b",
     "cmake/EdgeSearchConfig.cmake.in": "37a52a1d313a98fe54f545174fcf0780ca31d67cf747ff8ca6d4a4fb01a03ce5",
     "cmake/FindCurlImpersonate.cmake": "2b506e2b77935b3a6f08bfbe176407f93d38bfb91465360805e347ee4b97cc0b",
-    "include/edgesearch/browser.hpp": "3b9ce651c672b5b7483578a3d1612a74f9586b7c1b88f1597b4d3339819a31b1",
+    "include/edgesearch/browser.hpp": "17df27bc9fae8d57a0fd23a8825558c85f21f2ca73a51222511ce5cb4de3d235",
     "include/edgesearch/search.hpp": "cb76e2a0a0891e9093100ee22dfdf187f1a07ef794a65cb9c49e66e7df720544",
     "licenses/DDGS-MIT.txt": "767a763769d3c3dcd2b8947e4bdc57f04151f7ea4adbc0bf13e052c77e600427",
     "licenses/webserp-MIT.txt": "3fcb65c55462148837c46a98e35e18750147b7d77538d13f4d8d43b1c9274f78",
     "src/bounded_json.hpp": "4ba487dd266b754d91d4eb413997205c28f0ee66f8143396ca4500fade00c6ba",
-    "src/browser.cpp": "a6a9a8c63d76444d2f55a9d402228700b3ec59092a79d3e5640168c217802a68",
+    "src/browser.cpp": "1aa6b4a09bd0cfca72213b15cebed688789fa7a5600ffedfeb277bb40d2d6929",
     "src/browser_main.cpp": "3bbe5b23763b5a2764daa428e5d936512afb45cf2716b2cfb529fb094b77b64a",
     "src/browser_network.cpp": "20f867732b4b075bdaa85dfd12707e0378016390dbd8f1b7ac0592f12ea68839",
     "src/browser_network.hpp": "d71a41593046b4394e087b183ee25041f55bb76170f84445b31f78638c0566af",
@@ -49,7 +49,7 @@
     "tools/prepare_impersonate_source.py": "a030adc14717e42483e62773b6fb9c16cfab3ddc12d0317f591a57242272a3fd"
   },
   "integration_sha256": {
-    "worker.cpp": "2ef492471f9858b856d391c07dea250f9452449369f72e93e9b8574c6d9b93e9",
+    "worker.cpp": "0b900e3928624bac516ee431a6ec96fcbd8f1c9a773dfa9ac5e64c2cef1a24d6",
     "sdk_runtime.cpp": "7ba9ad1a607f97612c778bfbb1cbd0d3db3cd11bec5f9727d5363ab841a1e765",
     "patches/0001-cancellation.patch": "89fb66e8f8330d9b741d85744d8ba8e5164439ee9bc06a12b6972bf4d3aab33c",
     "patches/0002-sdk-runtime.patch": "ce4e028125c0692dd952fd1772789fc54c865c695a0f215f4b2c7efed526d3bf",

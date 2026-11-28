@@ -81,6 +81,18 @@ public:
     auto a = request.at("arguments");
     if (!a.is_object())
       throw std::runtime_error("Tool arguments must be an object");
+    if (name == "fetch_generated_image") {
+      // Internal command. Only URLs from the configured image service arrive here.
+      const auto url = a.at("url").get<std::string>();
+      if (url.size() > 4096 || url.compare(0, 8, "https://") != 0)
+        throw std::runtime_error("生成图片地址无效");
+      const auto image = browser_.open_https_image(url);
+      if (image.status != "ok" || image.resource_type != "image" ||
+          !image.retained_complete || image.image_data.empty() ||
+          image.image_data.size() > 2 * 1024 * 1024)
+        throw std::runtime_error("生成图片下载失败或超过 2MiB");
+      return {{"image", Json::parse(edgesearch::to_json(image)).at("image")}};
+    }
     if (name == "seed_sources") {
       const auto urls = a.at("urls");
       if (!urls.is_array() || urls.size() > 64)

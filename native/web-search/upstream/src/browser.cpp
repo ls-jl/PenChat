@@ -616,7 +616,10 @@ const Page& Browser::page(std::uint64_t id) const {
 Page Browser::open(const std::string& value, long timeout_ms) {
     return open_impl(value, timeout_ms, {});
 }
-Page Browser::open_impl(const std::string& value, long timeout_ms, const std::string& image_source, bool explicit_image) {
+Page Browser::open_https_image(const std::string& value, long timeout_ms) {
+    return open_impl(value, timeout_ms, {}, true, true);
+}
+Page Browser::open_impl(const std::string& value, long timeout_ms, const std::string& image_source, bool explicit_image, bool https_only) {
     if (!impl_) throw std::logic_error("browser has been moved");
     if (timeout_ms && (timeout_ms < 100 || timeout_ms > impl_->options.network.timeout_ms)) throw std::invalid_argument("timeout_ms exceeds configured browser budget");
     const auto budget = timeout_ms ? timeout_ms : impl_->options.network.timeout_ms;
@@ -685,7 +688,8 @@ Page Browser::open_impl(const std::string& value, long timeout_ms, const std::st
         }
         return http;
     }); };
-    auto repository = repo_fetch(url);
+    decltype(repo_fetch(url)) repository;
+    if (!https_only) repository = repo_fetch(url);
     if (repository) {
         auto attempts = std::move(result.network_attempts); auto stage = std::move(result.failure_stage);
         const auto count = result.network_attempt_count; const auto fallback = result.resolver_fallback_used;
@@ -693,7 +697,10 @@ Page Browser::open_impl(const std::string& value, long timeout_ms, const std::st
         result.network_attempt_count = count; result.resolver_fallback_used = fallback;
     }
     for (std::size_t hop = 0; !repository; ++hop) {
-        if (hop > 0) {
+        if (https_only && url.compare(0, 8, "https://") != 0) {
+            result.status = "invalid_redirect"; result.message = "image download requires HTTPS"; break;
+        }
+        if (hop > 0 && !https_only) {
             if (auto adapted = repo_fetch(url)) {
                 auto redirects = std::move(result.redirects); auto attempts = std::move(result.network_attempts); auto stage = std::move(result.failure_stage);
                 const auto count = result.network_attempt_count; const auto fallback = result.resolver_fallback_used;
@@ -708,7 +715,7 @@ Page Browser::open_impl(const std::string& value, long timeout_ms, const std::st
         detail::Request request;
         request.url = url; request.follow_redirects = false;
         request.timeout_ms = options.timeout_ms - static_cast<long>(spent);
-        request.public_network_only = !impl_->options.allow_private_network;
+        request.public_network_only = https_only || !impl_->options.allow_private_network;
         request.variant = image_source.empty() ? "page" : "image";
         const bool image_request = explicit_image || !image_source.empty() || !detail::image_url_mime(url).empty();
         request.headers = {image_request ? "Accept: image/avif,image/webp,image/png,image/jpeg,image/*;q=0.9,*/*;q=0.5" : "Accept: text/html,text/plain,text/markdown,application/json;q=0.9,*/*;q=0.5"};
@@ -734,7 +741,7 @@ Page Browser::open_impl(const std::string& value, long timeout_ms, const std::st
         result.status = http.status; result.message = http.message;
         if (http.status == "ok" || http.status == "http_error") {
             auto parsed = extract_page(http.body, url, http.content_type, impl_->options);
-            if (!parsed.static_redirect.empty() && http.status == "ok") {
+            if (!https_only && !parsed.static_redirect.empty() && http.status == "ok") {
                 if (hop >= 3) { result.status = "redirect_limit"; result.message = "more than 3 redirects"; break; }
                 result.redirects.push_back(parsed.static_redirect); url = parsed.static_redirect; continue;
             }
