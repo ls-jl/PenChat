@@ -842,6 +842,7 @@ void App::build() {
     settingsPage();
   else if(view_=="chat_memory")chatMemoryPage();
   else if(view_=="image_generation")imageGenerationPage();
+  else if(view_=="image_models")imageModelPickerPage();
   else if (view_ == "ui_scale")
     uiScalePage();
   else if (view_ == "font_size")
@@ -972,6 +973,7 @@ void App::show(const std::string &view) {
   if (view != view_) composerShortcut_.reset();
   if ((view_ == "web_source" || view_ == "web_details") && view != "web_source")
     cancelWebReader();
+  if(view_=="image_models"&&view!=view_)cancelImageModelFetch();
   if (view_ == "feedback" && view != view_ && feedback_) feedback_->request("keys.cancel");
   if (view_ == "session_info" && view != view_) {
     ++sessionInfoGeneration_; sessionInfoPending_ = false;
@@ -2678,6 +2680,7 @@ void App::goBack() {
   if(onboardingConfig_&&view_=="provider"&&providerForm_.empty()){onboardingConfig_=false;show("onboarding");return;}
   if(view_=="backup_restore"){backups_->cancel();backupReload_=false;show("settings");return;}
   if (view_ == "update") { updateBack(); return; }
+  if(view_=="image_models"){show("image_generation");return;}
   if(view_=="chat_memory"||view_=="image_generation"){show("settings");return;}
   if (view_ == "feedback") {
     feedback_->request("keys.cancel");
@@ -3057,27 +3060,8 @@ void App::sendPrepared(Json model, Json input, const std::string &retryId,
                           services=std::move(services), imageSettings=std::move(imageSettings)]() mutable {
     try {
       auto requestModel = model.contains("api_key") ? model : db_.requestModel(model);
-      if (model.value("image_generation_enabled",false)) {
-        const auto provider=imageSettings.value("provider",std::string());
-        const auto providers=db_.query("SELECT name,base_url,api_key FROM providers WHERE id=? AND enabled=1",{provider});
-        if(!providers.empty()&&!imageSettings.value("model",std::string()).empty()) {
-          services.image=imageSettings;
-          services.image["protocol"]=imageSettings.value("protocol",std::string("openai"));
-          auto base=imageSettings.value("base_url",std::string());
-          if(base.empty()) {
-            base=providers[0].at("base_url").get<std::string>();
-            while(!base.empty()&&base.back()=='/')base.pop_back();
-            for(const std::string suffix:{"/chat/completions","/responses","/messages"}) {
-              if(base.size()>=suffix.size()&&!base.compare(base.size()-suffix.size(),suffix.size(),suffix)) {
-                base.resize(base.size()-suffix.size());break;
-              }
-            }
-          }
-          services.image["base_url"]=base;
-          services.image["api_key"]=providers[0].at("api_key");
-          services.image["provider_name"]=providers[0].at("name");
-        }
-      }
+      if(model.value("image_generation_enabled",false)&&!imageSettings.value("model",std::string()).empty())
+        services.image=imageConnection(std::move(imageSettings));
       services.approveImage=[this,approval,generation](Json detail) {
         if(cancel_)return false;
         detail["generation"]=generation;
@@ -3525,6 +3509,7 @@ void App::shutdown() {
   // Signal every independent task before waiting for any one of them. A slow
   // compaction/image job must not leave another request or capture running.
   cancel_ = true; modelCancel_ = true; titleCancel_ = true;
+  imageModelCancel_ = true;
   contextCancel_ = true; replyCancel_ = true;
   resetBack();
   closeImageViewer(false);
@@ -3560,6 +3545,7 @@ void App::shutdown() {
     network_.join();
   if (modelWorker_.joinable())
     modelWorker_.join();
+  if(imageModelWorker_.joinable())imageModelWorker_.join();
   if (titleWorker_.joinable())
     titleWorker_.join();
   if (generating_ && !assistant_.empty())

@@ -638,6 +638,18 @@ class App {
   void chatMemoryPage();
   void editMemory(const Json &entry);
   void imageGenerationPage();
+  void imageModelPickerPage();
+  void fetchImageModels();
+  void startImageModelFetch();
+  void cancelImageModelFetch();
+  void chooseImageModel(const std::string &id);
+  Json imageConnection(Json settings);
+  std::thread imageModelWorker_;
+  std::atomic<bool> imageModelCancel_{false};
+  bool imageModelRunning_=false,imageModelPending_=false;
+  uint64_t imageModelRequest_=0;
+  Json imageModelChoices_=Json::array();
+  std::string imageModelFilter_,imageModelError_;
   bool chatToolEvent(const Event &event);
   std::shared_ptr<std::atomic<int>> imageApproval_;
   lv_obj_t *imageApprovalModal_=nullptr,*chatToolConfirmation_=nullptr;

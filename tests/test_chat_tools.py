@@ -11,6 +11,7 @@ import struct
 import tempfile
 import threading
 import time
+import urllib.parse
 import zlib
 
 from image_gestures import capture, drag, pinch
@@ -32,6 +33,19 @@ class Fixture(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
     def log_message(self,*args):
         pass
+
+    def do_GET(self):
+        url=urllib.parse.urlsplit(self.path)
+        self.server.model_queries.append((url.path,urllib.parse.parse_qs(url.query),
+            self.headers.get('Authorization'),self.headers.get('x-goog-api-key')))
+        if url.path=='/v1/models':
+            return self.reply({'data':[{'id':'chat-only'}, {'id':'test-image-model'}, {'id':'test-image-model'}]})
+        if url.path=='/image/v1beta/models':
+            if urllib.parse.parse_qs(url.query).get('pageToken')==['next+/=']:
+                return self.reply({'models':[{'name':'models/gemini-test-image','supportedGenerationMethods':['generateContent']}]})
+            return self.reply({'models':[{'name':'models/gemini-text','supportedGenerationMethods':['generateContent']},
+                {'name':'models/imagen-predict','supportedGenerationMethods':['predict']}], 'nextPageToken':'next+/='})
+        return self.reply({'error':{'message':'Fixture does not expose a model list'}},404)
 
     def do_POST(self):
         config=self.server
@@ -513,6 +527,7 @@ def test_memory(server):
 
 def test_tool_settings(server):
     from choice_ui import select
+    server.model_queries=[]
 
     def enter_field(app, name, value):
         app.setting(name)
@@ -564,15 +579,46 @@ def test_tool_settings(server):
                     assert first[0]==second[0] and first[3]<second[1]
                 capture(app,OUT/f'image-api-settings-{w}.png')
                 app.setting('image_provider');select(app,'img')
+                app.setting('image_model')
+                query=('/v1/models',{},'Bearer fixture-image',None)
+                openai='image_model_option:test-image-model'
+                def model_rows():
+                    return app.diag()['settings']['rows']
+                wait_for(lambda:openai in model_rows())
+                assert server.model_queries[-1]==query
+                assert model_rows()[openai]['bounds'][1]<model_rows()['image_model_option:chat-only']['bounds'][1]
+                app.setting(openai)
+                wait_for(lambda:app.diag()['view']=='image_generation')
+                assert setting_value(path,'image_generation')['model']=='test-image-model'
+
                 app.setting('image_protocol');select(app,'gemini')
-                enter_field(app,'image_model','image-fixture')
-                enter_field(app,'image_url','https://example.org/v1beta')
+                base=f'http://127.0.0.1:{server.server_port}/image/v1beta'
+                enter_field(app,'image_url',base)
+                app.setting('image_model')
+                gemini='image_model_option:gemini-test-image'
+                wait_for(lambda:gemini in model_rows())
+                assert 'image_model_option:imagen-predict' not in model_rows()
+                assert server.model_queries[-2:]==[
+                    ('/image/v1beta/models',{},None,'fixture-image'),
+                    ('/image/v1beta/models',{'pageToken':['next+/=']},None,'fixture-image')]
+                capture(app,OUT/f'image-model-list-{w}.png')
+                app.setting(gemini)
+                wait_for(lambda:app.diag()['view']=='image_generation')
                 app.setting('image_shape');select(app,'wide')
                 app.setting('image_approval');select(app,'auto')
                 assert setting_value(path,'image_generation')=={
-                    'provider':'img','protocol':'gemini','model':'image-fixture',
-                    'base_url':'https://example.org/v1beta','shape':'wide','automatic':True}
+                    'provider':'img','protocol':'gemini','model':'gemini-test-image',
+                    'base_url':base,'shape':'wide','automatic':True}
                 capture(app,OUT/f'image-settings-{w}.png')
+                if w==960:
+                    bad=f'http://127.0.0.1:{server.server_port}/unavailable'
+                    enter_field(app,'image_url',bad)
+                    app.setting('image_model')
+                    wait_for(lambda:server.model_queries[-1][0]=='/unavailable/models')
+                    assert setting_value(path,'image_generation')['model']=='gemini-test-image'
+                    enter_field(app,'image_model_manual','private-image-model')
+                    wait_for(lambda:app.diag()['view']=='image_generation')
+                    assert setting_value(path,'image_generation')['model']=='private-image-model'
             finally:
                 app.close()
 

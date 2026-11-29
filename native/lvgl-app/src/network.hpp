@@ -53,7 +53,8 @@ HttpResult apiRequest(const Json &model, const std::string &resource,
                       const std::string &method, const std::string &body,
                       std::atomic<bool> &cancel,
                       std::function<void(const char *, size_t)> chunks = {},
-                      std::function<bool()> complete = {});
+                      std::function<bool()> complete = {}, const Json &requestHeaders = nullptr,
+                      size_t responseLimit = 0);
 struct ChatToolServices {
   Json memories = Json::array(), image = Json::object();
   std::string userText, userMessage, plotFont;

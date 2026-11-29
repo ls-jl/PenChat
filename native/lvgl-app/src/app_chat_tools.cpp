@@ -2,10 +2,15 @@
 #include "chat_memory.hpp"
 #include "generated_image.hpp"
 #include "theme.hpp"
+#include <cctype>
 
 namespace penchat {
 namespace {
 constexpr const char *ImageSettings = "image_generation";
+std::string foldedModelId(std::string value) {
+  for(auto &c:value)c=char(std::tolower(static_cast<unsigned char>(c)));
+  return value;
+}
 std::string imageShape(const std::string &shape) {
   return shape=="wide"?"横图":shape=="tall"?"竖图":"方图";
 }
@@ -138,8 +143,9 @@ void App::imageGenerationPage() {
     choiceMenu("image_protocol",{{"openai","OpenAI 兼容"},{"gemini","Gemini 原生"}},protocol,
       [save](const std::string &value){save("protocol",value);});
   });
-  row("image_model","图片模型",model.empty()?"必填 · 服务商提供的模型 ID":model,[this,model,save] {
-    edit(model,"输入图片模型 ID",[save](const std::string &value){save("model",value);},128);
+  row("image_model","图片模型",model.empty()?"获取并选择图片模型":model,[this] {
+    show("image_models");
+    fetchImageModels();
   });
   row("image_url","API 地址",base.empty()?"沿用服务商地址 · 可单独填写":base,[this,base,save] {
     edit(base,"填写 HTTPS 接口地址，留空则沿用服务商地址",
@@ -155,6 +161,119 @@ void App::imageGenerationPage() {
     choiceMenu("image_approval",{{"ask","每次确认"},{"auto","明确要求时直接生成"}},
       automatic?"auto":"ask",[save](const std::string &value){save("automatic",value=="auto");});
   });
+}
+
+Json App::imageConnection(Json settings) {
+  const auto provider=settings.value("provider",std::string());
+  const auto providers=db_.query("SELECT name,base_url,api_key FROM providers WHERE id=? AND enabled=1",{provider});
+  if(providers.empty())return Json::object();
+  const auto &connection=providers.front();
+  const auto protocol=settings.value("protocol",std::string("openai"));
+  const auto base=imageApiBase(settings.value("base_url",std::string()),connection.at("base_url").get<std::string>());
+  settings["protocol"]=protocol;
+  settings["base_url"]=base;
+  settings["api_key"]=connection.at("api_key");
+  settings["provider_name"]=connection.at("name");
+  return settings;
+}
+
+void App::chooseImageModel(const std::string &id) {
+  auto settings=objectField(db_.settings(),ImageSettings);
+  settings["model"]=id;
+  db_.setting(ImageSettings,settings);
+  show("image_generation");
+}
+
+void App::cancelImageModelFetch() {
+  ++imageModelRequest_;
+  imageModelCancel_=true;
+  imageModelPending_=false;
+  imageModelChoices_=Json::array();
+  imageModelError_.clear();
+  imageModelFilter_.clear();
+}
+
+void App::fetchImageModels() {
+  if(imageModelPending_||(imageModelRunning_&&!imageModelCancel_))return;
+  imageModelPending_=true;
+  imageModelChoices_=Json::array();
+  imageModelError_.clear();
+  startImageModelFetch();
+  build();
+}
+
+void App::startImageModelFetch() {
+  if(!imageModelPending_||imageModelRunning_)return;
+  imageModelPending_=false;
+  const auto config=objectField(db_.settings(),ImageSettings);
+  if(config.value("provider",std::string()).empty()) {
+    imageModelError_="先返回并选择生图服务商，或手动填写模型 ID。";
+    return;
+  }
+  if(imageModelWorker_.joinable())imageModelWorker_.join();
+  imageModelCancel_=false;
+  imageModelRunning_=true;
+  const auto request=++imageModelRequest_;
+  imageModelWorker_=std::thread([this,config,request] {
+    Json result={{"request",request}};
+    try {
+      const auto connection=imageConnection(config);
+      if(connection.empty())throw std::runtime_error("原服务商不可用，请重新选择。");
+      result["models"]=fetchImageModelList(connection,imageModelCancel_);
+    } catch(const std::exception &error) {
+      result["error"]=redactApiError(error.what(),Json::object());
+    }
+    events_.push("image_models_result",std::move(result));
+  });
+}
+
+void App::imageModelPickerPage() {
+  pageHeader("选择图片模型");
+  const bool loading=imageModelPending_||(imageModelRunning_&&!imageModelCancel_);
+  auto refresh=pageAction("刷新",uiMetrics_.dp(12),uiMetrics_.touchTarget(76),[this]{fetchImageModels();});
+  if(loading)lv_obj_add_state(refresh,LV_STATE_DISABLED);
+  const auto model=objectField(db_.settings(),ImageSettings).value("model",std::string());
+  const auto flow=uiMetrics_.form();
+  const int inset=flow.inset,width=std::max(1,layout().contentWidth()-2*inset);
+  const int pitch=settingsRowHeight()+flow.settingsGap;
+  int y=flow.settingsTop;
+  const auto row=[&](const std::string &key,const std::string &title,const std::string &detail,
+                     std::function<void()> action) {
+    settingsRow(key,title,detail,inset,y,width,std::move(action));
+    y+=pitch;
+  };
+  row("image_model_manual","手动填写",model.empty()?"未列出的模型也可填写 ID":model,[this,model] {
+    edit(model,"输入图片模型 ID",[this](const std::string &value){chooseImageModel(value);},128,"ZhCNPreferred",
+      [this]{if(view_=="image_models")build();});
+  });
+  if(loading||!imageModelError_.empty()||imageModelChoices_.empty()) {
+    label(pageContent_,loading?"正在从服务商获取模型…":!imageModelError_.empty()?imageModelError_:
+      "服务商没有返回可供选择的模型，可手动填写模型 ID。",inset,y,width,UiFont::FormNote,theme::palette().muted);
+    return;
+  }
+  if(imageModelChoices_.size()>12) {
+    row("image_model_filter","筛选模型",imageModelFilter_.empty()?"按模型 ID 筛选":imageModelFilter_,[this] {
+      edit(imageModelFilter_,"输入模型 ID 的一部分，留空显示所有结果",[this](const std::string &value) {
+        imageModelFilter_=value;build();
+      },128);
+    });
+  }
+  const auto filter=foldedModelId(imageModelFilter_);
+  size_t shown=0;
+  for(const auto &option:imageModelChoices_) {
+    const auto id=option.at("id").get<std::string>();
+    if(!filter.empty()&&foldedModelId(id).find(filter)==std::string::npos)continue;
+    if(shown==40) {
+      label(pageContent_,"还有更多结果，可按模型 ID 筛选。",inset,y,width,UiFont::FormNote,theme::palette().muted);
+      break;
+    }
+    ++shown;
+    const std::string capability=option.at("image_hint").get<bool>()?"可能支持生图":"服务商未标明生图能力";
+    row("image_model_option:"+id,id,id==model?"当前使用 · "+capability:capability,
+        [this,id]{chooseImageModel(id);});
+  }
+  if(!shown)label(pageContent_,"没有匹配的模型，试试其他关键词，或手动填写。",inset,y,width,
+    UiFont::FormNote,theme::palette().muted);
 }
 
 void App::imageProgressTick() {
@@ -220,6 +339,18 @@ Json App::imageProgressDiagnostic() const {
 
 bool App::chatToolEvent(const Event &event) {
   const auto &data=event.data;
+  if(event.type=="image_models_result") {
+    imageModelRunning_=false;
+    if(view_=="image_models") {
+      if(data.value("request",uint64_t(0))==imageModelRequest_) {
+        imageModelChoices_=data.value("models",Json::array());
+        imageModelError_=data.value("error",std::string());
+      }
+      startImageModelFetch();
+      if(!editor_.active&&!keyboard_&&!modal_)build();
+    }
+    return true;
+  }
   if (event.type == "chat_image_progress") {
     if (generating_ && data.value("generation", -1) == networkGeneration_ &&
         data.value("session", std::string()) == session_ &&

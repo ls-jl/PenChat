@@ -12,7 +12,7 @@ def interactive_viewport(state, bounds):
     return viewport
 
 def controls(state):
-    assert state['view'] in ('settings','keyboard_settings','chat_memory','image_generation'), state['view']
+    assert state['view'] in ('settings','keyboard_settings','chat_memory','image_generation','image_models'), state['view']
     panel=dict(state['settings'])
     if state['view']!='settings':
         panel.update(viewport=state['page']['viewport'],scrolling=state['page']['scrolling'])

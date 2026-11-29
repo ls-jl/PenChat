@@ -69,6 +69,10 @@ int main() {
 
   Json cfg={{"protocol","openai"},{"base_url","https://example.org/custom/v1"},
     {"api_key","test-only"},{"model","image-fixture"},{"shape","wide"}};
+  check(imageApiBase("","https://example.org/custom/v1/chat/completions/")=="https://example.org/custom/v1",
+        "inherited chat endpoint should resolve to the shared API base");
+  check(imageApiBase("https://example.org/image/v1beta","https://example.org/chat/v1")=="https://example.org/image/v1beta",
+        "explicit image API base should win");
   auto openai=generatedImageRequest(cfg,"A test image");
   check(openai.url=="https://example.org/custom/v1/images/generations"&&
     openai.body["size"]=="1536x1024"&&openai.headers["Authorization"]=="Bearer test-only","OpenAI wire");

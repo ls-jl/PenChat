@@ -157,14 +157,15 @@ Json fetchModelList(const Json &model, std::atomic<bool> &cancel) {
 HttpResult apiRequest(const Json &model, const std::string &resource,
                       const std::string &method, const std::string &body,
                       std::atomic<bool> &cancel, std::function<void(const char *, size_t)> chunks,
-                      std::function<bool()> complete) {
-  auto headers = apiHeaders(model);
+                      std::function<bool()> complete, const Json &requestHeaders, size_t responseLimit) {
+  auto headers = requestHeaders.is_null() ? apiHeaders(model) : requestHeaders;
   const auto headerProfile = headers.dump();
   bool hasAccept = false;
   for (auto it = headers.begin(); it != headers.end(); ++it)
     if (lower(it.key()) == "accept") hasAccept = true;
   if (chunks && !hasAccept) headers["Accept"] = "text/event-stream, application/json";
   auto connection = apiOptions(model);
+  if(responseLimit)connection.responseBytes=std::min(connection.responseBytes,responseLimit);
   if (model.contains("tool_remaining_ms"))
     connection.timeout = int(std::max<int64_t>(
         1, std::min<int64_t>(connection.timeout,

@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <memory>
+#include <set>
 #include <stdexcept>
 
 namespace penchat {
@@ -57,6 +58,105 @@ std::string rootUrl(const std::string &value) {
   while(!root.empty()&&root.back()=='/')root.pop_back();
   return root;
 }
+constexpr char imagesResource[]="/images/generations";
+bool removeEndpoint(std::string &root,const std::string &suffix) {
+  if(root.size()<suffix.size()||root.compare(root.size()-suffix.size(),suffix.size(),suffix))return false;
+  root.resize(root.size()-suffix.size());return true;
+}
+Json imageHeaders(const std::string &protocol,const std::string &key) {
+  return {{"Content-Type","application/json"},
+    {protocol=="gemini"?"x-goog-api-key":"Authorization",protocol=="gemini"?key:"Bearer "+key}};
+}
+bool geminiModelId(const std::string &id) {
+  return std::all_of(id.begin(),id.end(),[](unsigned char c){
+    return std::isalnum(c)||c=='-'||c=='_'||c=='.';
+  });
+}
+bool listsImageOutput(const Json &model,const std::string &id) {
+  for(const char *field:{"output_modalities","outputModalities"}) {
+    const auto modes=model.find(field);
+    if(modes!=model.end()&&modes->is_array())
+      return std::find(modes->begin(),modes->end(),"image")!=modes->end()||
+             std::find(modes->begin(),modes->end(),"IMAGE")!=modes->end();
+  }
+  auto name=id;
+  for(auto &c:name)c=char(std::tolower(static_cast<unsigned char>(c)));
+  for(const char *hint:{"image","dall-e","flux","seedream","stable-diffusion"})
+    if(name.find(hint)!=std::string::npos)return true;
+  return false;
+}
+}
+
+std::string imageApiBase(const std::string &configured,const std::string &inherited) {
+  if(!configured.empty())return configured;
+  auto root=inherited;
+  while(!root.empty()&&root.back()=='/')root.pop_back();
+  for(const char *suffix:{"/chat/completions","/responses","/messages"})if(removeEndpoint(root,suffix))break;
+  return root;
+}
+
+Json fetchImageModelList(const Json &config,std::atomic<bool> &cancel) {
+  const auto protocol=config.value("protocol",std::string("openai"));
+  const auto key=config.value("api_key",std::string());
+  if(key.empty())throw std::runtime_error("请先在模型管理中填写服务商的 API Key");
+  if(protocol!="openai"&&protocol!="gemini")throw std::runtime_error("不支持的文生图协议");
+  const bool gemini=protocol=="gemini";
+  auto root=rootUrl(config.at("base_url").get<std::string>());
+  if(!gemini)removeEndpoint(root,imagesResource);
+  const auto headers=imageHeaders(protocol,key);
+  Json request={{"base_url",root},{"api_key",key},{"provider_id",config.value("provider",std::string())},
+                {"provider_metadata",{{"api","chat"}}}};
+  auto choices=Json::array();
+  std::set<std::string> ids,tokens;
+  std::string resource="/models";
+  const auto deadline=ticks()+20000;
+  for(int page=0;page<20;++page) {
+    const auto remaining=deadline-ticks();
+    if(cancel||remaining<=0)throw std::runtime_error("模型列表获取已停止");
+    request["tool_remaining_ms"]=remaining;
+    const auto reply=apiRequest(request,resource,"GET","",cancel,{},{},headers,2*1024*1024);
+    if(cancel)throw std::runtime_error("模型列表获取已取消");
+    if(!reply.error.empty()||reply.status<200||reply.status>=300) {
+      if(reply.status==401||reply.status==403)
+        throw std::runtime_error("模型列表权限不足，请检查服务商密钥");
+      if(reply.status>=400)throw std::runtime_error("服务商未提供模型列表（HTTP "+std::to_string(reply.status)+"）");
+      throw std::runtime_error("模型列表获取失败，请检查地址和网络后重试");
+    }
+    const auto document=Json::parse(reply.body,nullptr,false);
+    if(!document.is_object())throw std::runtime_error("服务商返回的模型列表格式无效");
+    const auto rows=document.find(gemini?"models":"data");
+    if(rows==document.end()||!rows->is_array())throw std::runtime_error("服务商返回的模型列表格式无效");
+    for(const auto &row:*rows) {
+      if(!row.is_object())continue;
+      const auto name=row.find(gemini?"name":"id");
+      if(name==row.end()||!name->is_string())continue;
+      auto id=name->get<std::string>();
+      if(gemini) {
+        if(id.compare(0,7,"models/")!=0)continue;
+        id.erase(0,7);
+        if(!geminiModelId(id))continue;
+        const auto methods=row.find("supportedGenerationMethods");
+        if(methods!=row.end()&&methods->is_array()&&
+           std::find(methods->begin(),methods->end(),"generateContent")==methods->end())continue;
+      }
+      if(id.empty()||id.size()>128||std::any_of(id.begin(),id.end(),[](unsigned char c){return c<32||c==127;}))continue;
+      if(ids.insert(id).second)choices.push_back({{"id",id},{"image_hint",listsImageOutput(row,id)}});
+      if(choices.size()>2000)throw std::runtime_error("服务商模型列表过大，请手动填写模型 ID");
+    }
+    const auto token=gemini?document.value("nextPageToken",std::string()):std::string();
+    if(token.empty()) {
+      std::stable_sort(choices.begin(),choices.end(),[](const Json &a,const Json &b) {
+        if(a.at("image_hint")!=b.at("image_hint"))return a.at("image_hint")>b.at("image_hint");
+        return a.at("id")<b.at("id");
+      });
+      return choices;
+    }
+    if(token.size()>1024||!tokens.insert(token).second)throw std::runtime_error("模型列表分页无效");
+    std::unique_ptr<char,decltype(&curl_free)> escaped(curl_easy_escape(nullptr,token.data(),int(token.size())),curl_free);
+    if(!escaped)throw std::runtime_error("模型列表分页无效");
+    resource=std::string("/models?pageToken=")+escaped.get();
+  }
+  throw std::runtime_error("服务商模型列表分页过多，请手动填写模型 ID");
 }
 
 GeneratedImageRequest generatedImageRequest(const Json &config,const std::string &prompt) {
@@ -67,19 +167,18 @@ GeneratedImageRequest generatedImageRequest(const Json &config,const std::string
      (shape!="square"&&shape!="wide"&&shape!="tall"))
     throw std::runtime_error("请检查生图模型、密钥、提示词和画幅");
   if(kind=="gemini") {
-    if(!std::all_of(model.begin(),model.end(),[](unsigned char c){return std::isalnum(c)||c=='-'||c=='_'||c=='.';}))
+    if(!geminiModelId(model))
       throw std::runtime_error("Gemini 图片模型请填写模型名称");
     const auto ratio=shape=="wide"?"3:2":shape=="tall"?"2:3":"1:1";
-    return {root+"/models/"+model+":generateContent",{{"Content-Type","application/json"},{"x-goog-api-key",key}},
+    return {root+"/models/"+model+":generateContent",imageHeaders(kind,key),
       {{"contents",Json::array({{{"parts",Json::array({{{"text",prompt}}})}}})},
        {"generationConfig",{{"responseModalities",Json::array({"TEXT","IMAGE"})},{"imageConfig",{{"aspectRatio",ratio}}}}}}};
   }
   if(kind!="openai")throw std::runtime_error("不支持的文生图协议");
   const auto size=shape=="wide"?"1536x1024":shape=="tall"?"1024x1536":"1024x1024";
-  constexpr const char *resource="/images/generations";
-  if(root.size()<std::char_traits<char>::length(resource)||
-     root.compare(root.size()-std::char_traits<char>::length(resource),std::string::npos,resource))root+=resource;
-  return {root,{{"Content-Type","application/json"},{"Authorization","Bearer "+key}},
+  removeEndpoint(root,imagesResource);
+  root+=imagesResource;
+  return {root,imageHeaders(kind,key),
     {{"model",model},{"prompt",prompt},{"n",1},{"size",size}}};
 }
 

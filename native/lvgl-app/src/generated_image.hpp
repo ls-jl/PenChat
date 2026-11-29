@@ -2,6 +2,8 @@
 #include "common.hpp"
 
 namespace penchat {
+std::string imageApiBase(const std::string &configured,const std::string &inherited);
+Json fetchImageModelList(const Json &config,std::atomic<bool> &cancel);
 struct GeneratedImageRequest { std::string url; Json headers, body; };
 GeneratedImageRequest generatedImageRequest(const Json &config,const std::string &prompt);
 struct GeneratedImageResult { std::string bytes, url; };
