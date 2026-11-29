@@ -369,7 +369,7 @@ void App::historyDrawer(bool entering) {
   navigation_ = box(screenObj_, 0, 0, screen_.width, screen_.height, 0x000000);
   lv_obj_set_scrollable(navigation_, false);
   lv_obj_set_style_bg_opa(navigation_, visibleShade, 0);
-  if(visibleShade!=drawerShade)motion::backdrop(navigation_,drawerShade,180);
+  if(!entering&&visibleShade!=drawerShade)motion::backdrop(navigation_,drawerShade,200);
   lv_obj_set_clickable(navigation_, true);
   const int panelWidth = screen_.width * 2 / 3;
   const int listLeft=layout().portrait()?layout().navigationX():uiMetrics_.dp(12);
@@ -455,6 +455,14 @@ void App::historyDrawer(bool entering) {
                                   lv_obj_get_scroll_bottom(navigationList_)));
   lv_obj_scroll_to_y(navigationList_, std::min(navigationScroll_, end),
                      LV_ANIM_OFF);
+  if(entering) {
+    auto layer=navigation_;
+    motion::state(layer)->closing=true; // Block input to rows while they are sliding.
+    motion::animate(layer,0,1000,200,[layer,panel,panelWidth,drawerShade](int progress){
+      lv_obj_set_style_translate_x(panel,-panelWidth*(1000-progress)/1000,0);
+      lv_obj_set_style_bg_opa(layer,drawerShade*progress/1000,0);
+    },[layer]{motion::state(layer)->closing=false;},lv_anim_path_ease_in_out);
+  }
 }
 
 } // namespace penchat

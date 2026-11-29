@@ -41,7 +41,8 @@ inline void cancel(lv_obj_t *object) {
   lv_anim_delete(value,nullptr);value->paint={};value->done={};
 }
 inline void animate(lv_obj_t *object,int from,int to,int duration,
-                    std::function<void(int)> paint,std::function<void()> done={}) {
+                    std::function<void(int)> paint,std::function<void()> done={},
+                    lv_anim_path_cb_t path=lv_anim_path_ease_out) {
   auto value=state(object);lv_anim_delete(value,nullptr);
   value->value=from;value->to=to;value->paint=std::move(paint);value->done=std::move(done);
   value->paint(from);
@@ -51,7 +52,7 @@ inline void animate(lv_obj_t *object,int from,int to,int duration,
   }
   lv_anim_t animation;lv_anim_init(&animation);lv_anim_set_var(&animation,value);
   lv_anim_set_values(&animation,from,to);lv_anim_set_duration(&animation,duration);
-  lv_anim_set_path_cb(&animation,lv_anim_path_ease_out);
+  lv_anim_set_path_cb(&animation,path);
   lv_anim_set_exec_cb(&animation,[](void *data,int32_t position){auto value=static_cast<State *>(data);value->value=position;if(value->paint)value->paint(position);});
   lv_anim_set_completed_cb(&animation,[](lv_anim_t *animation){
     auto value=static_cast<State *>(animation->var);auto completed=value->done;

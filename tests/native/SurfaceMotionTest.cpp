@@ -85,9 +85,14 @@ int main(){
   const int drawerShade=lv_obj_get_style_bg_opa(drawer,LV_PART_MAIN);
   assert(drawerShade>0&&drawerShade<120);
   SurfaceSnapshot exit(drawer);lv_obj_delete(drawer);
-  exit.show(-160,0,drawerShade);
+  exit.show(-160,0,drawerShade,160,{},lv_anim_path_ease_in_out);
   auto exitLayer=lv_obj_get_child(screen,-1);
   assert(lv_obj_get_style_bg_opa(exitLayer,LV_PART_MAIN)==drawerShade);
+  now+=40;lv_timer_handler();
+  const int leavingShade=lv_obj_get_style_bg_opa(exitLayer,LV_PART_MAIN);
+  const int remainingX=lv_obj_get_style_translate_x(lv_obj_get_child(exitLayer,0),LV_PART_MAIN);
+  assert(remainingX<0&&remainingX>-80&&leavingShade<drawerShade&&leavingShade>drawerShade/2);
+  assert(std::abs((160+remainingX)*drawerShade-leavingShade*160)<=160+drawerShade);
   now+=200;lv_timer_handler();motion::finishAll();
   assert(!motion::retiring()&&lv_obj_get_child_count(screen)==count);
   lv_display_delete(display);lv_deinit();

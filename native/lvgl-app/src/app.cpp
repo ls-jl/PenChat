@@ -2730,7 +2730,8 @@ void App::closeNavigation(bool resumeCamera) {
   if (object) {
     if(resumeCamera&&visible_&&inputFocused_) {
       auto panel=lv_obj_get_child(object,0);SurfaceSnapshot snapshot(panel);
-      snapshot.show(-lv_obj_get_width(panel),0,lv_obj_get_style_bg_opa(object,LV_PART_MAIN));
+      snapshot.show(-lv_obj_get_width(panel),0,lv_obj_get_style_bg_opa(object,LV_PART_MAIN),
+                    160,{},lv_anim_path_ease_in_out);
     }
     lv_obj_delete(object);
   }
@@ -2751,10 +2752,6 @@ void App::toggleNavigation() {
   navigationScroll_ = 0;
   navigationOpen_ = true;
   historyDrawer(true);
-  if(navigation_) {
-    auto panel=lv_obj_get_child(navigation_,0);
-    slideSurfaceIn(panel,-lv_obj_get_width(panel),0);
-  }
 }
 lv_point_t App::photoPoint(lv_point_t point) const {
   if(layout().portrait())return point;
@@ -4690,6 +4687,7 @@ Json App::diagnostics() const {
       {"composer_text_bounds", {entry.x1,entry.y1,entry.x2,entry.y2}},
       {"navigation_open", navigationOpen_},
       {"history_backdrop_opacity",navigation_?lv_obj_get_style_bg_opa(navigation_,LV_PART_MAIN):0},
+      {"history_slide_x",navigation_?lv_obj_get_style_translate_x(lv_obj_get_child(navigation_,0),LV_PART_MAIN):0},
       {"menu_backdrop_opacity",attachments_?lv_obj_get_style_bg_opa(attachments_,LV_PART_MAIN):0},
       {"session_info", view_ == "session_info" ? sessionInfoData_ : Json::object()},
       {"session_info_busy", sessionInfoBusy_},
