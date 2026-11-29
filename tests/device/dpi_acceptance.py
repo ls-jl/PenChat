@@ -228,7 +228,8 @@ try:
     touch(W-12,H//2);wait(lambda:not state()['modal'])
     tap_bounds(state()['navigation_footer']['settings']['bounds'])
     wait(lambda:state()['view']=='settings');capture('settings')
-    assert len(state()['settings']['rows'])==27
+    settings_rows=state()['settings']['rows']
+    assert len(settings_rows)==30 and {'plot_enabled','chat_memory','image_generation'}<=settings_rows.keys()
     if args.scale_settings or args.theme_settings:
         result['scale_settings']=[]
         for percent in ((75,125,150,100) if args.scale_settings else (100,)):
@@ -310,7 +311,7 @@ try:
     result['official_keyboard_scope']='Separate keyboard-handoff / official-editing acceptance'
     result['layout']='compact' if s6 else 'portrait' if H>W else 'wide'
     result['typed_letters']=4
-    result['settings_rows']=27
+    result['settings_rows']=len(settings_rows)
     result['history_menu']=True
     result['provider_field']=True
 except BaseException as error:
