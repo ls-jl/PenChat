@@ -47,7 +47,8 @@ public:
   SurfaceSnapshot(const SurfaceSnapshot &)=delete;
   SurfaceSnapshot &operator=(const SurfaceSnapshot &)=delete;
   void show(int dx,int dy,int scrim=0,int duration=180,std::function<void()> completed={},
-            lv_anim_path_cb_t path=lv_anim_path_ease_out) {
+            lv_anim_path_cb_t path=lv_anim_path_ease_out,int shadeDuration=0,
+            lv_color_t shadeColor=lv_color_black()) {
     if(!buffer_)return;
     auto layer=lv_obj_create(lv_screen_active());lv_obj_remove_style_all(layer);
     lv_obj_set_size(layer,LV_PCT(100),LV_PCT(100));lv_obj_set_scrollable(layer,false);
@@ -64,13 +65,24 @@ public:
     },LV_EVENT_DELETE,buffer_);
     lv_obj_set_style_translate_x(picture,x_,0);lv_obj_set_style_translate_y(picture,y_,0);
     buffer_=nullptr;motion::block(layer);motion::state(layer)->closing=true;
-    if(scrim)lv_obj_set_style_bg_color(layer,lv_color_hex(0),0);
+    if(scrim)lv_obj_set_style_bg_color(layer,shadeColor,0);
     const int startX=x_,startY=y_;
-    motion::animate(layer,0,1000,duration,[layer,picture,startX,startY,dx,dy,scrim](int progress){
+    const auto move=[picture,startX,startY,dx,dy](int progress) {
       lv_obj_set_style_translate_x(picture,startX+(dx-startX)*progress/1000,0);
       lv_obj_set_style_translate_y(picture,startY+(dy-startY)*progress/1000,0);
-      if(scrim)lv_obj_set_style_bg_opa(layer,scrim*(1000-progress)/1000,0);
-    },[layer,completed]{lv_obj_delete(layer);if(completed)completed();},path);
+    };
+    const auto finish=[layer,completed]{lv_obj_delete(layer);if(completed)completed();};
+    if(scrim&&shadeDuration>duration) {
+      motion::animate(picture,0,1000,duration,move,{},path);
+      motion::animate(layer,scrim,0,shadeDuration,[layer](int opacity) {
+        lv_obj_set_style_bg_opa(layer,opacity,0);
+      },finish,path);
+    } else {
+      motion::animate(layer,0,1000,duration,[layer,move,scrim](int progress) {
+        move(progress);
+        if(scrim)lv_obj_set_style_bg_opa(layer,scrim*(1000-progress)/1000,0);
+      },finish,path);
+    }
   }
 };
 inline void slideSurfaceIn(lv_obj_t *object,int dx,int dy,int duration=180,std::function<void()> completed={}) {

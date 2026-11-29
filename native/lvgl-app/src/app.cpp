@@ -2731,7 +2731,8 @@ void App::closeNavigation(bool resumeCamera) {
     if(resumeCamera&&visible_&&inputFocused_) {
       auto panel=lv_obj_get_child(object,0);SurfaceSnapshot snapshot(panel);
       snapshot.show(-lv_obj_get_width(panel),0,lv_obj_get_style_bg_opa(object,LV_PART_MAIN),
-                    160,{},lv_anim_path_ease_in_out);
+                    160,{},lv_anim_path_ease_in_out,theme::mode()==theme::Mode::Light?300:240,
+                    lv_obj_get_style_bg_color(object,LV_PART_MAIN));
     }
     lv_obj_delete(object);
   }

@@ -362,15 +362,17 @@ void App::historyDrawer(bool entering) {
     navigationScroll_ = std::max(0, int(lv_obj_get_scroll_y(navigationList_)));
   historyRows_.clear();historyCaptions_.clear();navigationFooter_.clear();
   auto previous = navigation_;
-  constexpr int drawerShade=120;
+  const bool light=theme::mode()==theme::Mode::Light;
+  const int drawerShade=light?88:120;
+  const int shadeDuration=light?440:340;
+  const auto shadeColor=light?theme::palette().text:theme::palette().scrim;
   const int visibleShade=previous?lv_obj_get_style_bg_opa(previous,LV_PART_MAIN):entering?0:drawerShade;
   navigation_ = navigationList_ = navigationActive_ = nullptr;
   if (previous)
     lv_obj_delete(previous);
-  navigation_ = box(screenObj_, 0, 0, screen_.width, screen_.height, 0x000000);
+  navigation_ = box(screenObj_, 0, 0, screen_.width, screen_.height, shadeColor);
   lv_obj_set_scrollable(navigation_, false);
   lv_obj_set_style_bg_opa(navigation_, visibleShade, 0);
-  if(!entering&&visibleShade!=drawerShade)motion::backdrop(navigation_,drawerShade,200);
   lv_obj_set_clickable(navigation_, true);
   const int panelWidth = screen_.width * 2 / 3;
   const int listLeft=layout().portrait()?layout().navigationX():uiMetrics_.dp(12);
@@ -457,12 +459,18 @@ void App::historyDrawer(bool entering) {
   lv_obj_scroll_to_y(navigationList_, std::min(navigationScroll_, end),
                      LV_ANIM_OFF);
   if(entering) {
+    motion::state(panel)->closing=true;
+    motion::animate(panel,-panelWidth,0,200,[panel](int x) {
+      lv_obj_set_style_translate_x(panel,x,0);
+    },[panel]{motion::state(panel)->closing=false;},lv_anim_path_ease_in_out);
+  }
+  if(visibleShade!=drawerShade) {
+    // The opaque drawer is above the shade. Only the uncovered chat is tinted.
     auto layer=navigation_;
-    motion::state(layer)->closing=true; // Block input to rows while they are sliding.
-    motion::animate(layer,0,1000,200,[layer,panel,panelWidth,drawerShade](int progress){
-      lv_obj_set_style_translate_x(panel,-panelWidth*(1000-progress)/1000,0);
-      lv_obj_set_style_bg_opa(layer,drawerShade*progress/1000,0);
-    },[layer]{motion::state(layer)->closing=false;},lv_anim_path_ease_in_out);
+    const int duration=shadeDuration*(drawerShade-visibleShade)/drawerShade;
+    motion::animate(layer,visibleShade,drawerShade,duration,[layer](int opacity) {
+      lv_obj_set_style_bg_opa(layer,opacity,0);
+    },{},lv_anim_path_ease_in_out);
   }
 }
 
