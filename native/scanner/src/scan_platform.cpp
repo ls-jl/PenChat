@@ -20,9 +20,11 @@ void Hardware::reserve(const Json &lease) {
   close();
   lease_ = lease;
   try {
-    resolved_=resolveScanProfile(lease_);
+    const bool deferredFormats=lease_.contains("video_formats")&&lease_.at("video_formats").empty();
+    if(!deferredFormats)resolved_=resolveScanProfile(lease_);
+    const bool cvi=resolved_&&profile().platform==PlatformKind::Cvi;
 #ifdef PENCHAT_CVI_CAPTURE
-    if(profile().platform==PlatformKind::Cvi)verifyCviCaptureRuntime();
+    if(cvi)verifyCviCaptureRuntime();
 #endif
     for (auto &p : lease_.at("guardians"))
       if (!p["paused"].get<bool>() && same(p) &&
@@ -46,7 +48,7 @@ void Hardware::reserve(const Json &lease) {
     // CVI ISP/scaler streamoff may still be in its bounded drain after 250ms.
     // Let the stock process finish normally before escalating to SIGKILL.
     const auto graceful=std::chrono::steady_clock::now()+
-        std::chrono::milliseconds(profile().platform==PlatformKind::Cvi?2000:250);
+        std::chrono::milliseconds(cvi?2000:250);
     if(!waitUntil(graceful)) {
       for(const auto &owner:lease_.at("captures"))
         if(same(owner)&&!captureReleased(owner))kill(owner["pid"].get<int>(),SIGKILL);
@@ -55,6 +57,10 @@ void Hardware::reserve(const Json &lease) {
     // to finish exit_files/exit_task_work before any capture device is opened.
     require(waitUntil(std::chrono::steady_clock::now()+std::chrono::seconds(2)),
             "system capture is still releasing video devices");
+    if(deferredFormats) {
+      snapshotReservedScanFormats(lease_);
+      resolved_=resolveScanProfile(lease_);
+    }
     light(false);
     key_ = ::open(profile().keyNode.c_str(),
                   O_RDONLY | O_NONBLOCK | O_CLOEXEC);

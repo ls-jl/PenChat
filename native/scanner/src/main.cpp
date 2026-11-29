@@ -806,10 +806,23 @@ public:
         j.value("session", std::string()) != session_)
       return;
     request_ = j.value("requestId", request_);
-    if (type == "lease_ack" && state_ == "preparing") {
-      // Reserve the key and pause the stock capture owner before model work,
-      // but do not start our sensor. The parent already retained the lease.
-      hardware_->reserve(lease_);
+    const bool ownerAck=type=="lease_ack"&&state_=="preparing"&&
+       j.value("lease_stage",std::string())!="formats";
+    const bool formatsAck=type=="lease_ack"&&state_=="preparing_formats"&&
+       j.value("lease_stage",std::string())=="formats";
+    if(ownerAck||formatsAck) {
+      if(ownerAck) {
+        // Stock ownership is already journaled. For shared RK ISP paths the
+        // format journal is collected after release and acknowledged before
+        // the first capture can change the device format.
+        const bool deferredFormats=lease_.contains("video_formats")&&lease_.at("video_formats").empty();
+        hardware_->reserve(lease_);
+        if(deferredFormats) {
+          lease_=hardware_->reservedLease();state_="preparing_formats";
+          emit("lease",{{"lease",lease_},{"lease_stage","formats"}});
+          return;
+        }
+      }
       if(overlayObserving_)hardware_->observeKeysOnly(true);
       if (ocrKeys_) {
         hardware_->cameraToOcr(); lease_ = Json();
