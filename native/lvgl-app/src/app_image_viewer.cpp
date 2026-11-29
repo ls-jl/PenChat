@@ -83,7 +83,7 @@ void App::closeImageViewer(bool restore) {
   // The image owns its descriptor/frame until its DELETE event, independently
   // of chat rebuilds and the chat thumbnail texture map.
   lv_obj_delete(root);viewerFrame_.reset();viewerPlot_.reset();
-  viewerPlotRows_.clear();viewerPlotOut_=viewerPlotIn_=viewerPlotReset_=nullptr;
+  viewerPlotRows_.clear();viewerPlotReset_=nullptr;
   input_.cancel();composerTapAllowed_=false;
   if(restore&&view_=="archive_chat"&&body_){lv_obj_update_layout(body_);lv_obj_scroll_to_y(body_,viewerScroll_,LV_ANIM_OFF);paintVisible();}
   if(restore && view_=="chat" && body_) {
@@ -156,11 +156,13 @@ Json App::imageViewerDiagnostic() const {
     };
     const auto range=plotViewerRange();
     state["plot"]={{"range",{range.x0,range.x1,range.y0,range.y1}},
-      {"zoom_in",bounds(viewerPlotIn_)},{"zoom_out",bounds(viewerPlotOut_)},{"reset",bounds(viewerPlotReset_)},
+      {"reset",bounds(viewerPlotReset_)},
       {"close",bounds(viewerClose_)},{"canvas",bounds(viewerCanvas_)},{"curves",Json::array()}};
+    if(!viewerPlotRows_.empty())state["plot"]["equation_list"]=bounds(lv_obj_get_parent(viewerPlotRows_[0]));
     for(size_t i=0;i<viewerPlotRows_.size();++i)
       state["plot"]["curves"].push_back({{"visible",viewerPlotVisible_[i]},
-        {"expression",viewerPlot_->curves[i].expression},{"bounds",bounds(viewerPlotRows_[i])}});
+        {"expression",viewerPlot_->curves[i].expression},{"latex",viewerPlot_->curves[i].formula},
+        {"bounds",bounds(viewerPlotRows_[i])}});
   }
   state["preview_visible"]=!viewerFrame_&&viewerImage_&&lv_image_get_src(viewerImage_);
   state["zoom"]=viewerZoom_;state["pan"]={viewerPanX_,viewerPanY_};

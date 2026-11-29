@@ -89,18 +89,24 @@ inline void fade(lv_obj_t *object,int opacity,int duration,std::function<void()>
   animate(object,lv_obj_get_style_opa(object,LV_PART_MAIN),opacity,duration,
           [object](int value){lv_obj_set_style_opa(object,value,0);},std::move(done));
 }
+inline void backdrop(lv_obj_t *layer,int opacity,int duration) {
+  animate(layer,lv_obj_get_style_bg_opa(layer,LV_PART_MAIN),opacity,duration,
+          [layer](int value){lv_obj_set_style_bg_opa(layer,value,0);});
+}
 inline void block(lv_obj_t *object) {
   auto blocker=lv_obj_create(object);lv_obj_remove_style_all(blocker);
   lv_obj_set_size(blocker,LV_PCT(100),LV_PCT(100));lv_obj_set_clickable(blocker,true);
   lv_obj_set_scrollable(blocker,false);
 }
-inline void present(lv_obj_t *panel,int direction=1,const UiMetrics &metrics=UiMetrics()) {
+inline void present(lv_obj_t *panel,int direction=1,const UiMetrics &metrics=UiMetrics(),int shade=0) {
   auto layer=lv_obj_get_parent(panel);
+  int visibleShade=lv_obj_get_style_bg_opa(layer,LV_PART_MAIN);
   // Adopt a retiring menu into the new overlay. Its scrim is deleted before
   // painting the replacement, leaving exactly one stable overlay throughout.
   std::vector<State *> pending(live().begin(),live().end());
   for(auto outgoing:pending) {
     if(!live().count(outgoing)||!outgoing->retiredPanel||outgoing->object==layer)continue;
+    visibleShade=std::max(visibleShade,int(lv_obj_get_style_bg_opa(outgoing->object,LV_PART_MAIN)));
     auto oldPanel=outgoing->retiredPanel;
     lv_area_t before,parent;lv_obj_get_coords(oldPanel,&before);lv_obj_get_coords(layer,&parent);
     lv_obj_set_parent(oldPanel,layer);lv_obj_set_pos(oldPanel,before.x1-parent.x1,before.y1-parent.y1);
@@ -108,6 +114,10 @@ inline void present(lv_obj_t *panel,int direction=1,const UiMetrics &metrics=UiM
     lv_obj_delete(outgoing->object);
     block(oldPanel);lv_obj_move_foreground(panel);
     fade(oldPanel,0,100,[oldPanel]{lv_obj_delete(oldPanel);});
+  }
+  if(visibleShade||shade) {
+    lv_obj_set_style_bg_opa(layer,visibleShade,0);
+    backdrop(layer,shade,150);
   }
   // Translation is a style transform and does not change the scroll extent.
   const int distance=metrics.dp(6)*direction;
@@ -123,7 +133,10 @@ inline void dismiss(lv_obj_t *layer,lv_obj_t *panel) {
   block(layer);
   state(layer)->retiredPanel=panel;state(layer)->closing=true;
   if(panel)fade(panel,0,100);
-  fade(layer,0,100,[layer]{lv_obj_delete(layer);});
+  const int shade=lv_obj_get_style_bg_opa(layer,LV_PART_MAIN);
+  animate(layer,0,100,100,[layer,shade](int progress){
+    lv_obj_set_style_bg_opa(layer,shade*(100-progress)/100,0);
+  },[layer]{lv_obj_delete(layer);});
 }
 inline bool retiring() {
   for(auto value:live())if(value->closing)return true;

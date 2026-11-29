@@ -2730,7 +2730,7 @@ void App::closeNavigation(bool resumeCamera) {
   if (object) {
     if(resumeCamera&&visible_&&inputFocused_) {
       auto panel=lv_obj_get_child(object,0);SurfaceSnapshot snapshot(panel);
-      snapshot.show(-lv_obj_get_width(panel),0,true);
+      snapshot.show(-lv_obj_get_width(panel),0,lv_obj_get_style_bg_opa(object,LV_PART_MAIN));
     }
     lv_obj_delete(object);
   }
@@ -2750,7 +2750,7 @@ void App::toggleNavigation() {
   historyOffset_ = 0;
   navigationScroll_ = 0;
   navigationOpen_ = true;
-  historyDrawer();
+  historyDrawer(true);
   if(navigation_) {
     auto panel=lv_obj_get_child(navigation_,0);
     slideSurfaceIn(panel,-lv_obj_get_width(panel),0);
@@ -4689,6 +4689,8 @@ Json App::diagnostics() const {
       {"attachment_button",chatControls_?bounds(lv_obj_get_child(chatControls_,layout().portrait()?1:0)):Json()},
       {"composer_text_bounds", {entry.x1,entry.y1,entry.x2,entry.y2}},
       {"navigation_open", navigationOpen_},
+      {"history_backdrop_opacity",navigation_?lv_obj_get_style_bg_opa(navigation_,LV_PART_MAIN):0},
+      {"menu_backdrop_opacity",attachments_?lv_obj_get_style_bg_opa(attachments_,LV_PART_MAIN):0},
       {"session_info", view_ == "session_info" ? sessionInfoData_ : Json::object()},
       {"session_info_busy", sessionInfoBusy_},
       {"context_usage", contextUsageDiagnostic()},

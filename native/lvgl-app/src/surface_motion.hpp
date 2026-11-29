@@ -46,7 +46,7 @@ public:
   ~SurfaceSnapshot(){if(buffer_)lv_draw_buf_destroy(buffer_);}
   SurfaceSnapshot(const SurfaceSnapshot &)=delete;
   SurfaceSnapshot &operator=(const SurfaceSnapshot &)=delete;
-  void show(int dx,int dy,bool scrim=false,int duration=180,std::function<void()> completed={}) {
+  void show(int dx,int dy,int scrim=0,int duration=180,std::function<void()> completed={}) {
     if(!buffer_)return;
     auto layer=lv_obj_create(lv_screen_active());lv_obj_remove_style_all(layer);
     lv_obj_set_size(layer,LV_PCT(100),LV_PCT(100));lv_obj_set_scrollable(layer,false);
@@ -68,7 +68,7 @@ public:
     motion::animate(layer,0,1000,duration,[layer,picture,startX,startY,dx,dy,scrim](int progress){
       lv_obj_set_style_translate_x(picture,startX+(dx-startX)*progress/1000,0);
       lv_obj_set_style_translate_y(picture,startY+(dy-startY)*progress/1000,0);
-      if(scrim)lv_obj_set_style_bg_opa(layer,120*(1000-progress)/1000,0);
+      if(scrim)lv_obj_set_style_bg_opa(layer,scrim*(1000-progress)/1000,0);
     },[layer,completed]{lv_obj_delete(layer);if(completed)completed();});
   }
 };

@@ -152,7 +152,7 @@ def test_plots(server):
     for (w,h),protocol in zip(((960,266),(640,260),(568,1210)),('chat','responses','anthropic')):
         with tempfile.TemporaryDirectory(dir=OUT) as directory:
             path=Path(directory)
-            expressions=['y=x^2','1/x','sin(x)']
+            expressions=['y=x^2','1/x','x*sin(1/x)+cos(x)/(2+x^2)-sqrt(1+x^2)+sin(x)/4']
             reset(server,protocol,[('plot_function',{'curves':[{'expression':item} for item in expressions],'x_min':-4,'x_max':4})])
             fixture(path,server.server_port,protocol,'画一下函数图像')
             app=app_for(path,w,h)
@@ -170,13 +170,20 @@ def test_plots(server):
                 plot=lambda:app.diag()['image_viewer']['plot']
                 assert [curve['expression'] for curve in graph['curves']]==expressions
                 assert all(curve['visible'] for curve in graph['curves'])
+                assert 'zoom_in' not in graph and 'zoom_out' not in graph
+                assert graph['curves'][1]['latex']==[r'y=\frac{1}{x}']
+                assert r'x\cdot \sin\left(\frac{1}{x}\right)' in graph['curves'][2]['latex'][0]
+                first,long_curve=(graph['curves'][i]['bounds'] for i in (0,2))
+                if w>h:
+                    assert graph['reset'][2]<graph['canvas'][0] and graph['canvas'][1]<=graph['reset'][1]
+                    assert long_curve[3]-long_curve[1]>first[3]-first[1]
                 x0,y0,x1,y1=graph['canvas']
                 xmin,xmax,ymin,ymax=graph['range']
                 assert abs((xmax-xmin)/(x1-x0)-(ymax-ymin)/(y1-y0))<1e-6
                 capture(app,OUT/f'plot-viewer-{w}.png')
                 app.tap(*center(graph['curves'][1]['bounds']))
                 wait_for(lambda:not plot()['curves'][1]['visible'])
-                app.tap(*center(graph['zoom_in']))
+                pinch(app,*center(graph['canvas']),distance=56,scale=1.4)
                 zoomed=wait_for(lambda: r if (r:=plot()['range'])!=graph['range'] else None)
                 assert zoomed[1]-zoomed[0]<xmax-xmin
                 assert abs(sum(zoomed[:2])-xmin-xmax)<.25
@@ -201,11 +208,14 @@ def test_plots(server):
                 restored=open_chat_image(app,h)['plot']
                 assert [curve['expression'] for curve in restored['curves']]==expressions
                 if w==640:
-                    x0,y0,x1,y1=restored['curves'][0]['bounds']
-                    drag(app,(x0+x1)//2,min(y1+60,h-35),0,-80)
-                    curve=app.diag()['image_viewer']['plot']['curves'][2]
-                    assert 0<center(curve['bounds'])[1]<h
-                    app.tap(*center(curve['bounds']))
+                    left,top,right,bottom=restored['equation_list']
+                    for _ in range(6):
+                        x0,y0,x1,y1=app.diag()['image_viewer']['plot']['curves'][2]['bounds']
+                        visible_top,visible_bottom=max(y0,top),min(y1,bottom)
+                        if visible_bottom-visible_top>=24:break
+                        drag(app,(left+right)//2,bottom-12,0,-(bottom-top-24))
+                    else:raise AssertionError('Long equation is not reachable by scrolling')
+                    app.tap((x0+x1)//2,(visible_top+visible_bottom)//2)
                     wait_for(lambda:not app.diag()['image_viewer']['plot']['curves'][2]['visible'])
                 else:
                     assert restored['range']==graph['range']

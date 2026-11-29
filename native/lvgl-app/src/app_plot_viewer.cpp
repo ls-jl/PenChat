@@ -1,4 +1,5 @@
 #include "app.hpp"
+#include "src/misc/cache/instance/lv_image_cache.h"
 #include <cmath>
 #include <cstdio>
 
@@ -11,9 +12,38 @@ uint32_t curveInk(size_t curve) {
 }
 std::string tickLabel(double value,double step) {
   char label[30];
-  std::snprintf(label,sizeof(label),"%.5g",std::fabs(value)<step*1e-6?0.:value);
+  std::snprintf(label,sizeof(label),"%.6g",std::fabs(value)<step*1e-6?0.:value);
   return label;
 }
+void plotColor(cairo_t *drawing,uint32_t rgb,double alpha=1.) {
+  cairo_set_source_rgba(drawing,((rgb>>16)&255)/255.,((rgb>>8)&255)/255.,(rgb&255)/255.,alpha);
+}
+struct PlotCanvas {
+  App *app;
+  // Reuse one surface at the actual canvas size. LVGL consumes it on the UI
+  // thread, so both axes and the curves reach a flush together.
+  std::unique_ptr<cairo_surface_t,decltype(&cairo_surface_destroy)> surface;
+  std::unique_ptr<cairo_t,decltype(&cairo_destroy)> context;
+  lv_image_dsc_t image{};
+  PlotRange range{};
+  std::array<bool,3> visible{};
+  bool drawn=false;
+
+  PlotCanvas(App *owner,int width,int height,const std::string &fontPath)
+      : app(owner),surface(cairo_image_surface_create(CAIRO_FORMAT_RGB24,width,height),cairo_surface_destroy),
+        context(cairo_create(surface.get()),cairo_destroy) {
+    if(cairo_status(context.get())!=CAIRO_STATUS_SUCCESS)return;
+    selectPlotFont(context.get(),fontPath);
+    image.header.magic=LV_IMAGE_HEADER_MAGIC;
+    image.header.cf=LV_COLOR_FORMAT_XRGB8888;
+    image.header.w=width;
+    image.header.h=height;
+    image.header.stride=cairo_image_surface_get_stride(surface.get());
+    image.data_size=image.header.stride*height;
+    image.data=cairo_image_surface_get_data(surface.get());
+  }
+  ~PlotCanvas() {lv_image_cache_drop(&image);}
+};
 }
 
 void App::buildPlotViewer() {
@@ -22,76 +52,133 @@ void App::buildPlotViewer() {
   const int touch=uiMetrics_.touchTarget(),gap=uiMetrics_.dp(4);
   const int top=std::max(uiMetrics_.dp(6),layout().safeTop());
   const int edge=std::max(uiMetrics_.dp(8),layout().edgeSide(top,touch));
-  const bool stacked=screen_.width-2*edge<4*touch+uiMetrics_.dp(104);
-  const int controlY=top+(stacked?touch+gap:0), headerEnd=controlY+touch+uiMetrics_.dp(7);
-  const int right=screen_.width-edge;
+  const int available=screen_.width-2*edge,right=screen_.width-edge;
   const int bottom=screen_.height-layout().safeBottom();
-  const int railWidth=std::min(uiMetrics_.dp(206),(screen_.width-2*edge)/3);
-  const auto *curveFont=font(uiMetrics_.fontSize(UiFont::FieldValue));
-  const int curveHeight=std::max(touch,int(curveFont->line_height)+2*gap);
-  const int rowHeight=curveHeight+gap;
-  const int railHeight=portrait?int(viewerPlot_->curves.size())*rowHeight:bottom-headerEnd;
-  const int railY=portrait?bottom-railHeight:headerEnd;
-  const int chartX=portrait?edge:edge+railWidth+uiMetrics_.dp(10);
-  const int chartBottom=portrait?railY-uiMetrics_.dp(8):bottom;
+  const auto *titleFont=font(uiMetrics_.fontSize(UiFont::SettingsTitle));
+  const char *titleText="函数图形";
+  lv_point_t titleSize{};
+  lv_text_get_size(&titleSize,titleText,titleFont,0,0,LV_COORD_MAX,LV_TEXT_FLAG_NONE);
+  const int titleWidth=titleSize.x;
+  const int headerWidth=2*touch+titleWidth+2*gap;
+  const int railWidth=portrait?available:std::min(available*45/100,std::max(uiMetrics_.dp(206),headerWidth));
+  const bool stacked=railWidth<headerWidth;
+  const int titleX=stacked?edge:edge+touch+gap;
+  const int titleY=top+(stacked?touch+gap:0);
+  const int captionWidth=std::max(1,std::min(titleWidth,railWidth-(titleX-edge)-touch-gap));
+  const int headerEnd=titleY+touch+uiMetrics_.dp(7);
 
   viewerClose_=icon(imageViewer_,"back",edge,top,touch,touch,
     [this]{events_.push("image_view_close");},palette.surface);
-  auto title=label(imageViewer_,"函数图像",edge+touch+uiMetrics_.dp(10),
-    top+(touch-int(font(uiMetrics_.fontSize(UiFont::SettingsTitle))->line_height))/2,
-    std::max(1,right-edge-touch-uiMetrics_.dp(14)-(stacked?0:3*(touch+gap))),UiFont::SettingsTitle);
+  auto title=label(imageViewer_,titleText,titleX,titleY+(touch-int(titleFont->line_height))/2,
+    captionWidth,UiFont::SettingsTitle);
   lv_label_set_long_mode(title,LV_LABEL_LONG_MODE_DOTS);
-
-  viewerPlotOut_=icon(imageViewer_,"minus",right-3*touch-2*gap,controlY,touch,touch,
-    [this]{zoomImageViewer(viewerZoom_/1.4);},palette.surface);
-  viewerPlotIn_=icon(imageViewer_,"plus",right-2*touch-gap,controlY,touch,touch,
-    [this]{zoomImageViewer(viewerZoom_*1.4);},palette.surface);
-  viewerPlotReset_=icon(imageViewer_,"retry",right-touch,controlY,touch,touch,[this]{
-    viewerZoom_=1;viewerPanX_=viewerPanY_=0;viewerLastTap_=0;
+  viewerPlotReset_=icon(imageViewer_,"retry",titleX+captionWidth+gap,titleY,touch,touch,[this]{
+    viewerZoom_=1;viewerPanX_=viewerPanY_=0;
     updateImageViewer();
   },palette.surface);
 
-  viewerCanvas_=box(imageViewer_,chartX,headerEnd,std::max(1,right-chartX),std::max(1,chartBottom-headerEnd),
-    palette.background);
+  // Measure and rasterize each equation once, even when it spans rows. The
+  // rail scrolls existing objects and never reflows equations during redraw.
+  struct Caption {
+    std::shared_ptr<ImageFrame> frame;
+    int nameHeight;
+    int height;
+  };
+  const int formulaX=uiMetrics_.dp(21),inset=uiMetrics_.dp(6);
+  const int formulaWidth=std::max(1,railWidth-formulaX-inset);
+  const int formulaSize=uiMetrics_.sp(14);
+  const auto nameFont=font(uiMetrics_.fontSize(UiFont::FormHint));
+  std::vector<Caption> captions;
+  int contentHeight=0;
+  for(const auto &curve:viewerPlot_->curves) {
+    Block formula;
+    for(const auto &part:curve.formula)formula.runs.push_back({part,"",Math});
+    const auto measured=rich_.layout(formula,formulaWidth,formulaSize);
+    auto pixels=rich_.paint(formula,formulaWidth,0,measured.height,formulaSize);
+    auto frame=std::make_shared<ImageFrame>();
+    frame->width=pixels.width;frame->height=pixels.height;
+    frame->pixels=std::move(pixels.pixels);
+    const int nameHeight=curve.name.empty()?0:nameFont->line_height;
+    const int height=std::max(touch,frame->height+nameHeight+2*gap);
+    captions.push_back({std::move(frame),nameHeight,height});
+    contentHeight+=height+gap;
+  }
+  const int railHeight=portrait?std::min(contentHeight-gap,(bottom-headerEnd)/3):bottom-headerEnd;
+  const int railY=portrait?bottom-railHeight:headerEnd;
+  const int chartX=portrait?edge:edge+railWidth+uiMetrics_.dp(10);
+  const int chartY=portrait?headerEnd:top;
+  const int chartBottom=portrait?railY-uiMetrics_.dp(8):bottom;
+  const int chartWidth=std::max(1,right-chartX),chartHeight=std::max(1,chartBottom-chartY);
+
+  viewerCanvas_=box(imageViewer_,chartX,chartY,chartWidth,chartHeight,palette.background);
+  lv_obj_set_style_bg_opa(viewerCanvas_,LV_OPA_TRANSP,0);
   lv_obj_set_scrollable(viewerCanvas_,false);lv_obj_set_clickable(viewerCanvas_,false);
+  auto canvas=new PlotCanvas(this,chartWidth,chartHeight,plotFontPath_);
   lv_obj_add_event_cb(viewerCanvas_,[](lv_event_t *event){
-    static_cast<App *>(lv_event_get_user_data(event))->paintPlotViewer(event);
-  },LV_EVENT_DRAW_MAIN,this);
-  const int listWidth=portrait?right-edge:railWidth;
-  auto rail=box(imageViewer_,edge,railY,listWidth,std::max(1,railHeight),palette.sidebar);
+    auto cache=static_cast<PlotCanvas *>(lv_event_get_user_data(event));
+    cache->app->paintPlotViewer(event);
+  },LV_EVENT_DRAW_MAIN,canvas);
+  lv_obj_add_event_cb(viewerCanvas_,[](lv_event_t *event){
+    delete static_cast<PlotCanvas *>(lv_event_get_user_data(event));
+  },LV_EVENT_DELETE,canvas);
+
+  auto rail=box(imageViewer_,edge,railY,railWidth,std::max(1,railHeight),palette.sidebar);
   lv_obj_set_scroll_dir(rail,LV_DIR_VER);
-  lv_obj_set_scrollable(rail,int(viewerPlot_->curves.size())*rowHeight-gap>railHeight);
+  lv_obj_set_scrollable(rail,contentHeight-gap>railHeight);
+  lv_obj_set_scroll_elastic(rail,false);lv_obj_set_scroll_chain_ver(rail,false);
+  lv_obj_set_scrollbar_mode(rail,LV_SCROLLBAR_MODE_AUTO);
+  lv_obj_set_style_width(rail,uiMetrics_.dp(3),LV_PART_SCROLLBAR);
+  lv_obj_set_style_bg_color(rail,lv_color_hex(palette.muted),LV_PART_SCROLLBAR);
+  lv_obj_set_style_bg_opa(rail,LV_OPA_70,LV_PART_SCROLLBAR);
+
   viewerPlotVisible_={{true,true,true}};
-  for(size_t i=0;i<viewerPlot_->curves.size();++i) {
-    const auto &curve=viewerPlot_->curves[i];
-    const int dot=uiMetrics_.dp(10), labelX=uiMetrics_.dp(25);
-    auto row=box(rail,0,int(i)*rowHeight,listWidth,curveHeight,palette.surface);
+  int rowY=0;
+  for(size_t i=0;i<captions.size();++i) {
+    const auto &caption=captions[i];
+    const int dot=uiMetrics_.dp(9);
+    const int contentTop=(caption.height-caption.frame->height-caption.nameHeight)/2;
+    auto row=box(rail,0,rowY,railWidth-inset/2,caption.height,palette.surface);
+    rowY+=caption.height+gap;
     lv_obj_set_scrollable(row,false);lv_obj_set_clickable(row,true);
     lv_obj_set_style_radius(row,uiMetrics_.dp(8),0);
-    auto mark=box(row,uiMetrics_.dp(9),(curveHeight-dot)/2,dot,dot,curveInk(i));
+    auto mark=box(row,uiMetrics_.dp(8),(caption.height-dot)/2,dot,dot,curveInk(i));
     lv_obj_set_clickable(mark,false);lv_obj_set_scrollable(mark,false);
     lv_obj_set_style_radius(mark,LV_RADIUS_CIRCLE,0);
     lv_obj_set_style_border_width(mark,uiMetrics_.dp(2),0);
     lv_obj_set_style_border_color(mark,lv_color_hex(curveInk(i)),0);
-    const auto equal=curve.expression.find('=');
-    const auto heading=curve.name.empty()&&equal!=std::string::npos?curve.expression:
-      (curve.name.empty()?"y":curve.name)+" = "+curve.expression.substr(equal==std::string::npos?0:equal+1);
-    auto formula=label(row,heading,labelX,(curveHeight-int(curveFont->line_height))/2,
-      std::max(1,listWidth-labelX-uiMetrics_.dp(6)),UiFont::FieldValue);
-    lv_label_set_long_mode(formula,LV_LABEL_LONG_MODE_DOTS);
+    auto equation=box(row,formulaX,contentTop,formulaWidth,caption.frame->height+caption.nameHeight,palette.surface);
+    lv_obj_set_style_bg_opa(equation,LV_OPA_TRANSP,0);
+    const bool overflow=caption.frame->width>formulaWidth;
+    lv_obj_set_scroll_dir(equation,LV_DIR_HOR);
+    lv_obj_set_scroll_elastic(equation,false);
+    lv_obj_set_scrollable(equation,overflow);lv_obj_set_clickable(equation,overflow);
+    if(overflow)lv_obj_add_flag(equation,LV_OBJ_FLAG_EVENT_BUBBLE);
+    if(caption.nameHeight) {
+      auto name=label(equation,viewerPlot_->curves[i].name,inset,0,std::max(1,formulaWidth-inset),
+        UiFont::FormHint,palette.muted);
+      lv_obj_set_clickable(name,false);
+      lv_label_set_long_mode(name,LV_LABEL_LONG_MODE_DOTS);
+    }
+    auto formula=imageWidget(equation);
+    lv_obj_set_pos(formula,0,caption.nameHeight);
+    lv_obj_set_clickable(formula,false);
+    texture(formula,caption.frame,true);
     auto owner=new std::pair<App *,size_t>(this,i);
     lv_obj_add_event_cb(row,[](lv_event_t *event){
       auto data=static_cast<std::pair<App *,size_t> *>(lv_event_get_user_data(event));
-      if(lv_event_get_code(event)==LV_EVENT_DELETE){delete data;return;}
+      if(lv_event_get_code(event)==LV_EVENT_DELETE) {
+        if(lv_event_get_target_obj(event)==lv_event_get_current_target_obj(event))delete data;
+        return;
+      }
       if(lv_event_get_code(event)!=LV_EVENT_CLICKED)return;
       auto app=data->first;
-      auto row=lv_event_get_target_obj(event);
+      auto row=lv_event_get_current_target_obj(event);
       auto dot=lv_obj_get_child(row,0),formula=lv_obj_get_child(row,1);
       const auto i=data->second;
       const bool show=!app->viewerPlotVisible_[i];
       app->viewerPlotVisible_[i]=show;
       lv_obj_set_style_bg_opa(dot,show?LV_OPA_COVER:LV_OPA_TRANSP,0);
-      lv_obj_set_style_text_color(formula,lv_color_hex(show?theme::palette().text:theme::palette().muted),0);
+      lv_obj_set_style_opa(formula,show?LV_OPA_COVER:LV_OPA_50,0);
       app->updateImageViewer();
     },LV_EVENT_ALL,owner);
     viewerPlotRows_.push_back(row);
@@ -111,65 +198,110 @@ PlotRange App::plotViewerRange() const {
 }
 
 void App::paintPlotViewer(lv_event_t *event) {
-  if(!viewerPlot_||!viewerCanvas_)return;
+  auto &cache=*static_cast<PlotCanvas *>(lv_event_get_user_data(event));
   lv_area_t area;lv_obj_get_coords(viewerCanvas_,&area);
-  const int w=area.x2-area.x1,h=area.y2-area.y1;
-  if(w<2||h<2)return;
-  auto layer=lv_event_get_layer(event);
+  const int w=lv_area_get_width(&area)-1,h=lv_area_get_height(&area)-1;
+  if(w<2||h<2||!cache.image.data)return;
   const auto range=plotViewerRange();
-  auto px=[&](double x){return area.x1+int(std::lround((x-range.x0)/(range.x1-range.x0)*w));};
-  auto py=[&](double y){return area.y1+int(std::lround((range.y1-y)/(range.y1-range.y0)*h));};
-  const auto &palette=theme::palette();
-  auto line=[&](int x,int y,int dx,int dy,uint32_t color,int width,lv_opa_t opacity=LV_OPA_COVER){
-    lv_draw_line_dsc_t d;lv_draw_line_dsc_init(&d);
-    d.p1={x,y};d.p2={dx,dy};d.color=lv_color_hex(color);d.width=width;d.opa=opacity;
-    lv_draw_line(layer,&d);
-  };
-  const auto axisFont=font(uiMetrics_.sp(13));
-  auto text=[&](int x,int y,const std::string &value) {
-    const int limit=uiMetrics_.dp(90),height=axisFont->line_height;
-    if(y+height-1>area.y2||y<area.y1||x>=area.x2)return;
-    lv_draw_label_dsc_t d;lv_draw_label_dsc_init(&d);
-    d.font=axisFont;d.color=lv_color_hex(palette.text);d.text=value.c_str();d.text_local=true;
-    const lv_area_t bounds{x,y,std::min(area.x2,x+limit),y+height-1};
-    lv_draw_label(layer,&d,&bounds);
-  };
-  constexpr lv_opa_t MinorGrid=LV_OPA_40;
-  const int axisX=std::max(area.x1,std::min(area.x2,px(0)));
-  const int axisY=std::max(area.y1,std::min(area.y2,py(0)));
-  const int pads=uiMetrics_.dp(6);
-  for(bool horizontal:{true,false}) {
-    const auto low=horizontal?range.x0:range.y0,high=horizontal?range.x1:range.y1;
-    const int divisions=std::max(2,std::min(10,(horizontal?w:h)/std::max(1,uiMetrics_.dp(horizontal?73:44))));
-    const auto major=plotTickStep(high-low,divisions), minor=major/2.;
-    const auto first=std::ceil(low/minor);
-    for(int i=0;i<28;++i) {
-      const double index=first+i,tick=index*minor;
-      if(tick>high)break;
-      const bool majorLine=std::fmod(std::fabs(index),2.)<.5;
-      const int pos=horizontal?px(tick):py(tick);
-      if(horizontal)line(pos,area.y1,pos,area.y2,palette.border,1,majorLine?LV_OPA_COVER:MinorGrid);
-      else line(area.x1,pos,area.x2,pos,palette.border,1,majorLine?LV_OPA_COVER:MinorGrid);
-      if(majorLine&&std::fabs(tick)>minor*1e-6) {
-        if(horizontal&&pos<area.x2-uiMetrics_.dp(30))
-          text(pos+pads,std::min(area.y2-axisFont->line_height,axisY+pads),tickLabel(tick,major));
-        if(!horizontal&&pos>=area.y1+pads&&std::abs(pos-axisY)>axisFont->line_height)
-          text(std::max(area.x1+pads,std::min(area.x2-uiMetrics_.dp(52),axisX+pads)),
-               pos-axisFont->line_height,tickLabel(tick,major));
+  const auto &previous=cache.range;
+  if(!cache.drawn||range.x0!=previous.x0||range.x1!=previous.x1||range.y0!=previous.y0||
+     range.y1!=previous.y1||cache.visible!=viewerPlotVisible_) {
+    cache.range=range;cache.visible=viewerPlotVisible_;cache.drawn=true;
+    auto cr=cache.context.get();
+    const auto &palette=theme::palette();
+    plotColor(cr,palette.background);cairo_paint(cr);
+    const auto px=[&](double x){return (x-range.x0)/(range.x1-range.x0)*w;};
+    const auto py=[&](double y){return (range.y1-y)/(range.y1-range.y0)*h;};
+    const auto line=[&](double x,double y,double right,double bottom) {
+      cairo_move_to(cr,x,y);cairo_line_to(cr,right,bottom);
+    };
+    cairo_set_line_width(cr,1);
+    cairo_set_line_cap(cr,CAIRO_LINE_CAP_BUTT);
+    for(bool horizontal:{true,false}) {
+      const auto low=horizontal?range.x0:range.y0,high=horizontal?range.x1:range.y1;
+      const int divisions=std::max(2,std::min(10,(horizontal?w:h)/std::max(1,uiMetrics_.dp(horizontal?73:44))));
+      const double major=plotTickStep(high-low,divisions),minor=major/2;
+      const auto first=std::ceil(low/minor);
+      for(int i=0;i<28;++i) {
+        const double index=first+i,tick=index*minor;
+        if(tick>high)break;
+        if(std::fabs(tick)<minor*1e-6)continue;
+        const auto at=std::floor(horizontal?px(tick):py(tick))+.5;
+        plotColor(cr,palette.border,std::fmod(std::fabs(index),2.)<.5?1.:.44);
+        if(horizontal)line(at,0,at,h+1);else line(0,at,w+1,at);
+        cairo_stroke(cr);
       }
     }
+    plotColor(cr,palette.muted);
+    if(range.x0<=0&&range.x1>=0) {
+      const auto x=std::floor(px(0))+.5;
+      line(x,0,x,h+1);
+    }
+    if(range.y0<=0&&range.y1>=0) {
+      const auto y=std::floor(py(0))+.5;
+      line(0,y,w+1,y);
+    }
+    cairo_stroke(cr);
+
+    const int samples=std::max(128,std::min(1100,w));
+    cairo_set_line_width(cr,std::max(1.5,uiMetrics_.dp(2)*.9));
+    cairo_set_line_cap(cr,CAIRO_LINE_CAP_ROUND);
+    cairo_set_line_join(cr,CAIRO_LINE_JOIN_ROUND);
+    for(size_t i=0;i<viewerPlot_->curves.size();++i)if(viewerPlotVisible_[i]) {
+      plotColor(cr,curveInk(i));
+      double lastX=0,lastY=0;
+      bool connected=false;
+      visitPlotSegments(viewerPlot_->curves[i],range,samples,[&](double x,double y,double nextX,double nextY) {
+        if(!connected||lastX!=x||lastY!=y)cairo_move_to(cr,px(x),py(y));
+        cairo_line_to(cr,px(nextX),py(nextY));
+        lastX=nextX;lastY=nextY;connected=true;
+      },(range.y1-range.y0)/h*.25);
+      cairo_stroke(cr);
+    }
+
+    // Tick labels have fixed edge positions. An axis entering or leaving the
+    // viewport cannot move its numeric labels onto other labels or controls.
+    const double size=uiMetrics_.sp(12),pad=uiMetrics_.dp(6);
+    cairo_set_font_size(cr,size);
+    const auto text=[&](double x,double y,const std::string &value) {
+      plotColor(cr,palette.background,.84);
+      cairo_text_extents_t extents;
+      cairo_text_extents(cr,value.c_str(),&extents);
+      cairo_rectangle(cr,x-1,y-size,extents.x_advance+2,size+2);
+      cairo_fill(cr);
+      plotColor(cr,palette.text);
+      cairo_move_to(cr,x,y);cairo_show_text(cr,value.c_str());
+    };
+    text(pad,pad+size,"y");
+    text(w-pad-size,h-pad,"x");
+    for(bool horizontal:{true,false}) {
+      const auto low=horizontal?range.x0:range.y0,high=horizontal?range.x1:range.y1;
+      const int divisions=std::max(2,std::min(10,(horizontal?w:h)/std::max(1,uiMetrics_.dp(horizontal?73:44))));
+      const double major=plotTickStep(high-low,divisions);
+      const double first=std::ceil(low/major);
+      double rightEdge=pad;
+      for(int i=0;i<16;++i) {
+        const double tick=(first+i)*major;
+        if(tick>high)break;
+        const auto value=tickLabel(tick,major);
+        if(horizontal) {
+          cairo_text_extents_t extents;
+          cairo_text_extents(cr,value.c_str(),&extents);
+          const auto x=std::round(px(tick)-extents.x_advance/2);
+          if(x<rightEdge||x+extents.x_advance>w-pad-2*size)continue;
+          text(x,h-pad,value);
+          rightEdge=x+extents.x_advance+pad;
+        } else {
+          const auto y=std::round(py(tick)+size*.35);
+          if(y>=pad+2*size&&y<=h-pad-size)text(pad,y,value);
+        }
+      }
+    }
+    cairo_surface_flush(cache.surface.get());
   }
-  if(range.x0<=0&&range.x1>=0)line(axisX,area.y1,axisX,area.y2,palette.muted,1);
-  if(range.y0<=0&&range.y1>=0)line(area.x1,axisY,area.x2,axisY,palette.muted,1);
-  text(area.x2-uiMetrics_.dp(15),std::max(area.y1,axisY-axisFont->line_height),"x");
-  text(std::min(area.x2-uiMetrics_.dp(16),axisX+pads),area.y1+uiMetrics_.dp(2),"y");
-  if(range.x0<=0&&range.x1>=0&&range.y0<=0&&range.y1>=0)
-    text(axisX+pads,std::min(area.y2-axisFont->line_height,axisY+pads),"0");
-  const int samples=std::max(132,std::min(400,w/2));
-  const int stroke=std::max(2,uiMetrics_.dp(2));
-  for(size_t i=0;i<viewerPlot_->curves.size();++i) if(viewerPlotVisible_[i])
-    visitPlotSegments(viewerPlot_->curves[i],range,samples,[&](double x,double y,double dx,double dy) {
-      line(px(x),py(y),px(dx),py(dy),curveInk(i),stroke);
-    });
+  lv_draw_image_dsc_t descriptor;
+  lv_draw_image_dsc_init(&descriptor);
+  descriptor.src=&cache.image;
+  lv_draw_image(lv_event_get_layer(event),&descriptor,&area);
 }
 }

@@ -23,6 +23,19 @@ int main() {
   rejects([]{evaluatePlotExpression("x;print(7)",0);});
   rejects([]{evaluatePlotExpression(std::string(34,'(')+"x"+std::string(34,')'),0);});
   std::atomic<bool> cancel{false};
+  const Json detailed={{"curves",Json::array({{{"expression","x*sin(1/x)-sqrt(x^2+1)+2e-3"}},
+                                              {{"expression","1/(x-.13)"}}})}};
+  const auto formatted=prepareFunctionPlot(detailed,cancel);
+  const auto &notation=formatted.curves[0].formula;
+  check(notation.size()==3&&notation[0]=="y=x\\cdot \\sin\\left(\\frac{1}{x}\\right)"
+      &&notation[1].find("\\sqrt")!=std::string::npos
+      &&notation[2].find("\\times 10^{-3}")!=std::string::npos,"display notation and additive wrap points");
+  int segments=0;
+  visitPlotSegments(formatted.curves[1],{-1,1,-6,6},24,[&](double x,double y,double nextX,double nextY){
+    check((x<.13)==(nextX<.13)&&std::fabs(y)<=6&&std::fabs(nextY)<=6,"refinement crossed a pole or clipped range");
+    ++segments;
+  },.002);
+  check(segments>24&&segments<=48,"adaptive refinement and bounded segment count");
   const Json graph={{"curves",Json::array({{{"expression","tan(x)"}},{{"expression","sqrt(x)"}},{{"expression","x^2"}}})}};
   const auto png=renderFunctionPlot(graph,cancel);
   const auto shape=validateGeneratedImage(png);

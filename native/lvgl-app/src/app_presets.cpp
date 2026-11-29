@@ -50,7 +50,7 @@ void App::presetPicker() {
   popupKind_="presets";
   lv_obj_set_scrollable(attachments_,false);
   lv_obj_set_style_bg_color(attachments_,lv_color_hex(theme::palette().scrim),0);
-  lv_obj_set_style_bg_opa(attachments_,LV_OPA_50,0);
+  lv_obj_set_style_bg_opa(attachments_,LV_OPA_TRANSP,0);
   menuAction(attachments_,[this]{closeAttachments();});
   auto panel=box(attachments_,area.x,area.y,area.width,area.height,theme::palette().surface);
   attachmentPanel_=panel;stylePopupPanel(panel,layout().portrait(),uiMetrics_);
@@ -68,7 +68,7 @@ void App::presetPicker() {
   }
   lv_obj_update_layout(panel);
   if(activeRow)lv_obj_scroll_to_view(activeRow,LV_ANIM_OFF);
-  motion::present(panel,1,uiMetrics_);
+  motion::present(panel,1,uiMetrics_,LV_OPA_50);
 }
 void App::presetsPage() {
   pageHeader("会话预设");

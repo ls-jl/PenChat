@@ -337,7 +337,7 @@ class App {
   std::unique_ptr<FunctionPlot> viewerPlot_;
   std::array<bool,3> viewerPlotVisible_{{true,true,true}};
   std::vector<lv_obj_t *> viewerPlotRows_;
-  lv_obj_t *viewerPlotOut_=nullptr,*viewerPlotIn_=nullptr,*viewerPlotReset_=nullptr;
+  lv_obj_t *viewerPlotReset_=nullptr;
   void buildPlotViewer();
   void paintPlotViewer(lv_event_t *event);
   PlotRange plotViewerRange() const;
@@ -672,7 +672,7 @@ class App {
   void compressionSettings();
   int providerScroll_ = 0;
   void editProvider(const std::string &id);
-  void historyDrawer();
+  void historyDrawer(bool entering=false);
   void toggleNavigation();
   void goBack();
   bool navigationRoot() const;

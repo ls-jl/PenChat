@@ -64,7 +64,7 @@ bool App::imageTouch(const Json &m) {
   if(g.mode==-1){if(!count)finishImageGesture();return true;}
   if(!count) {
     const int mode=g.mode;
-    if(viewer && mode==1 && !g.multi && viewerDistance_<=uiMetrics_.gestures().tapSquared() && (viewerFrame_||viewerPlot_)) {
+    if(viewer && mode==1 && !g.multi && viewerDistance_<=uiMetrics_.gestures().tapSquared() && viewerFrame_) {
       const auto now=ticks();
       const int x=viewerLastX_,y=viewerLastY_;
       if(viewerLastTap_ && now-viewerLastTap_<350 && std::abs(x-viewerLastTapX_)<uiMetrics_.dp(24) && std::abs(y-viewerLastTapY_)<uiMetrics_.dp(24))

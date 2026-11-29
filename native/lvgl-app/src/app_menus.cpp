@@ -53,7 +53,7 @@ void App::toggleAttachments() {
   attachments_ = box(lv_screen_active(),0,0,screen_.width,screen_.height);
   popupKind_ = "attachments";
   lv_obj_set_style_bg_color(attachments_, lv_color_hex(theme::palette().scrim), 0);
-  lv_obj_set_style_bg_opa(attachments_, LV_OPA_50, 0);
+  lv_obj_set_style_bg_opa(attachments_, LV_OPA_TRANSP, 0);
   lv_obj_set_scrollable(attachments_, false);
   menuAction(attachments_, [this] { closeAttachments(); });
   const bool photoAvailable=camera::deviceCapabilities().photoCamera;
@@ -197,7 +197,7 @@ void App::toggleAttachments() {
   sessionInfoSession_ = session_;
   sessionInfoData_ = Json::object();
   refreshSessionInfo();
-  motion::present(menu,1,uiMetrics_);
+  motion::present(menu,1,uiMetrics_,LV_OPA_50);
 }
 void App::modelPicker(bool forTitles) {
   closeAttachments();
@@ -208,7 +208,7 @@ void App::modelPicker(bool forTitles) {
   attachments_ = box(portrait?lv_screen_active():screenObj_,layout().gutter(),0,screen_.width-layout().gutter(),screen_.height);
   popupKind_ = forTitles ? "title_models" : "models";
   lv_obj_set_style_bg_color(attachments_, lv_color_hex(theme::palette().scrim), 0);
-  lv_obj_set_style_bg_opa(attachments_, LV_OPA_50, 0);
+  lv_obj_set_style_bg_opa(attachments_, LV_OPA_TRANSP, 0);
   lv_obj_set_scrollable(attachments_, false);
   menuAction(attachments_, [this] { closeAttachments(); });
   int naturalHeight=uiMetrics_.dp(8)+(forTitles?uiMetrics_.dp(48):0),naturalWidth=uiMetrics_.dp(264);
@@ -306,7 +306,7 @@ void App::modelPicker(bool forTitles) {
   if (forTitles && !models.empty())
     label(portrait?panel:attachments_, "长按模型查看完整名称", uiMetrics_.dp(portrait?14:24),
           portrait?y+uiMetrics_.dp(4):screen_.height-uiMetrics_.dp(50), panelWidth-uiMetrics_.dp(28), uiMetrics_.fontSize(UiFont::Detail), theme::palette().muted);
-  motion::present(panel,1,uiMetrics_);
+  motion::present(panel,1,uiMetrics_,LV_OPA_50);
 }
 void App::effortPicker() {
   auto model=currentModel();
@@ -316,7 +316,7 @@ void App::effortPicker() {
   attachments_=box(keepChatEditor()?lv_screen_active():screenObj_,0,0,screen_.width,screen_.height);
   popupKind_="effort";
   lv_obj_set_style_bg_color(attachments_,lv_color_hex(theme::palette().scrim),0);
-  lv_obj_set_style_bg_opa(attachments_,LV_OPA_60,0);
+  lv_obj_set_style_bg_opa(attachments_,LV_OPA_TRANSP,0);
   lv_obj_set_scrollable(attachments_,false);
   menuAction(attachments_,[this]{closeAttachments();});
   const auto safe=popupSafeArea(screen_.width,screen_.height,roundedDisplay_,uiMetrics_);
@@ -353,20 +353,23 @@ void App::effortPicker() {
         }
       });
   lv_obj_set_ext_click_area(slider,uiMetrics_.dp(8));
-  motion::present(panel,1,uiMetrics_);
+  motion::present(panel,1,uiMetrics_,LV_OPA_60);
 }
-void App::historyDrawer() {
+void App::historyDrawer(bool entering) {
   // Only the drawer is replaced when paging, keeping the underlying form/draft.
   if (navigationList_)
     navigationScroll_ = std::max(0, int(lv_obj_get_scroll_y(navigationList_)));
   historyRows_.clear();historyCaptions_.clear();navigationFooter_.clear();
   auto previous = navigation_;
+  constexpr int drawerShade=120;
+  const int visibleShade=previous?lv_obj_get_style_bg_opa(previous,LV_PART_MAIN):entering?0:drawerShade;
   navigation_ = navigationList_ = navigationActive_ = nullptr;
   if (previous)
     lv_obj_delete(previous);
   navigation_ = box(screenObj_, 0, 0, screen_.width, screen_.height, 0x000000);
   lv_obj_set_scrollable(navigation_, false);
-  lv_obj_set_style_bg_opa(navigation_, 120, 0);
+  lv_obj_set_style_bg_opa(navigation_, visibleShade, 0);
+  if(visibleShade!=drawerShade)motion::backdrop(navigation_,drawerShade,180);
   lv_obj_set_clickable(navigation_, true);
   const int panelWidth = screen_.width * 2 / 3;
   const int listLeft=layout().portrait()?layout().navigationX():uiMetrics_.dp(12);

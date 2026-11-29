@@ -21,11 +21,12 @@ namespace {
 constexpr double Pi = 3.14159265358979323846;
 enum class Op { Number, X, Add, Subtract, Multiply, Divide, Power, Negate,
                 Sin, Cos, Tan, Asin, Acos, Atan, Sqrt, Abs, Ln, Log, Exp };
-struct Instruction { Op op; double number=0; };
+struct Instruction { Op op; double number=0; std::string notation; };
 struct Expression {
   std::vector<Instruction> code;
+  std::vector<std::string> formula() const;
   double operator()(double x) const {
-    std::array<double,256> stack{};
+    std::array<double,256> stack;
     size_t n=0;
     for (const auto &i : code) {
       switch (i.op) {
@@ -54,6 +55,66 @@ struct Expression {
     return stack[0];
   }
 };
+
+std::vector<std::string> Expression::formula() const {
+  // Keep additive terms separate so the formula rail can wrap between terms
+  // without breaking a fraction, radical or a parenthesized expression.
+  enum Precedence { Sum, Product, Unary, Power, Atom };
+  struct Term {
+    std::vector<std::string> pieces;
+    Precedence precedence=Atom;
+    std::string text(Precedence minimum=Sum) const {
+      std::string result;
+      for(const auto &piece:pieces)result+=piece;
+      return precedence<minimum?"\\left("+result+"\\right)":result;
+    }
+  };
+  std::vector<Term> stack;
+  const auto take=[&] {
+    auto term=std::move(stack.back());
+    stack.pop_back();
+    return term;
+  };
+  const auto push=[&](std::string text,Precedence precedence=Atom) {
+    stack.push_back({{std::move(text)},precedence});
+  };
+  for(const auto &i:code) {
+    switch(i.op) {
+      case Op::Number: push(i.notation); break;
+      case Op::X: push("x"); break;
+      case Op::Add:
+      case Op::Subtract: {
+        const auto rhs=take();
+        auto &lhs=stack.back();
+        lhs.pieces.push_back((i.op==Op::Add?"{}+":"{}-")+rhs.text(Product));
+        lhs.precedence=Sum;
+        break;
+      }
+      case Op::Multiply:
+      case Op::Divide:
+      case Op::Power: {
+        const auto rhs=take(),lhs=take();
+        if(i.op==Op::Multiply)push(lhs.text(Product)+"\\cdot "+rhs.text(Power),Product);
+        else if(i.op==Op::Divide)push("\\frac{"+lhs.text()+"}{"+rhs.text()+"}");
+        else push("{"+lhs.text(Atom)+"}^{"+rhs.text()+"}",Power);
+        break;
+      }
+      case Op::Negate: push("-"+take().text(Power),Unary); break;
+      case Op::Sqrt: push("\\sqrt{"+take().text()+"}"); break;
+      case Op::Abs: push("\\left|"+take().text()+"\\right|"); break;
+      default: {
+        static const char *names[]={"\\sin","\\cos","\\tan","\\arcsin","\\arccos","\\arctan",
+                                     nullptr,nullptr,"\\ln","\\log","\\exp"};
+        push(std::string(names[int(i.op)-int(Op::Sin)])+"\\left("+take().text()+"\\right)");
+        break;
+      }
+    }
+  }
+  auto terms=std::move(stack.back().pieces);
+  terms.front().insert(0,"y=");
+  return terms;
+}
+
 class Parser {
   const std::string &text_;
   size_t p_=0;
@@ -67,9 +128,9 @@ class Parser {
   [[noreturn]] void error(const std::string &why) const {
     throw std::runtime_error("函数表达式第 "+std::to_string(p_+1)+" 字节："+why);
   }
-  void emit(Op op, double value=0) {
+  void emit(Op op, double value=0,std::string notation={}) {
     if(result_.code.size()>=256)error("表达式过于复杂");
-    result_.code.push_back({op,value});
+    result_.code.push_back({op,value,std::move(notation)});
   }
   void sum(int depth) {
     if(depth>32)error("嵌套超过 32 层");
@@ -99,7 +160,7 @@ class Parser {
   }
   void atom(int depth) {
     if(take('(')) {sum(depth+1);if(!take(')'))error("缺少右括号");return;}
-    if(pi()) {p_+=2;emit(Op::Number,Pi);return;}
+    if(pi()) {p_+=2;emit(Op::Number,Pi,"\\pi");return;}
     if(std::isdigit(static_cast<unsigned char>(peek()))||peek()=='.') {
       const auto start=p_;
       while(p_<text_.size()&&std::isdigit(static_cast<unsigned char>(text_[p_])))++p_;
@@ -118,13 +179,15 @@ class Parser {
       char *end=nullptr;
       const double n=std::strtod(token.c_str(),&end);
       if(token=="."||!end||*end||!std::isfinite(n))error("数字无效");
-      emit(Op::Number,n);return;
+      const auto exponent=token.find_first_of("eE");
+      emit(Op::Number,n,exponent==std::string::npos?token:
+           token.substr(0,exponent)+"\\times 10^{"+token.substr(exponent+1)+"}");return;
     }
     const auto start=p_;
     while(p_<text_.size()&&std::isalpha(static_cast<unsigned char>(text_[p_])))++p_;
     const auto name=text_.substr(start,p_-start);
     if(name=="x") {emit(Op::X);return;}
-    if(name=="pi"||name=="e") {emit(Op::Number,name=="pi"?Pi:std::exp(1.));return;}
+    if(name=="pi"||name=="e") {emit(Op::Number,name=="pi"?Pi:std::exp(1.),name=="pi"?"\\pi":"e");return;}
     static const std::map<std::string,Op> functions{
       {"sin",Op::Sin},{"cos",Op::Cos},{"tan",Op::Tan},{"asin",Op::Asin},{"acos",Op::Acos},
       {"atan",Op::Atan},{"sqrt",Op::Sqrt},{"abs",Op::Abs},{"ln",Op::Ln},{"log",Op::Log},{"exp",Op::Exp}};
@@ -145,6 +208,7 @@ public:
     return std::move(result_);
   }
 };
+}
 void selectPlotFont(cairo_t *cr,const std::string &path) {
   if(!path.empty()) {
     struct Font {
@@ -169,7 +233,6 @@ void selectPlotFont(cairo_t *cr,const std::string &path) {
   }
   cairo_select_font_face(cr,"Sans",CAIRO_FONT_SLANT_NORMAL,CAIRO_FONT_WEIGHT_NORMAL);
 }
-}
 double plotTickStep(double span, int divisions) {
   const double target=span/divisions, base=std::pow(10.,std::floor(std::log10(target)));
   const double ratio=target/base;
@@ -190,7 +253,9 @@ FunctionPlot prepareFunctionPlot(const Json &args,const std::atomic<bool> &cance
     const auto expression=entry.at("expression").get<std::string>();
     const auto name=entry.value("name",std::string());
     if(name.size()>96)throw std::runtime_error("曲线名称过长");
-    plot.curves.push_back({expression,name,[code=Parser(expression).parse()](double x){return code(x);}});
+    auto code=Parser(expression).parse();
+    auto formula=code.formula();
+    plot.curves.push_back({expression,name,[code=std::move(code)](double x){return code(x);},std::move(formula)});
   }
   const auto valid=[](double low,double high) {
     return std::isfinite(low)&&std::isfinite(high)&&std::fabs(low)<=1e9&&std::fabs(high)<=1e9&&high-low>=1e-8;
@@ -217,23 +282,43 @@ FunctionPlot prepareFunctionPlot(const Json &args,const std::atomic<bool> &cance
   return plot;
 }
 void visitPlotSegments(const PlotCurve &curve,const PlotRange &range,int samples,
-                       const std::function<void(double,double,double,double)> &visit) {
+                       const std::function<void(double,double,double,double)> &visit,
+                       double verticalTolerance) {
   const auto ymax=range.y1,ymin=range.y0,span=ymax-ymin;
   const auto step=(range.x1-range.x0)/samples;
+  const auto emit=[&](double left,double a,double right,double b) {
+    const auto clip=[&](double x,double y) {
+      const auto edge=std::max(ymin,std::min(ymax,y));
+      return y==edge?x:left+(right-left)*(edge-a)/(b-a);
+    };
+    visit(clip(left,a),std::max(ymin,std::min(ymax,a)),clip(right,b),std::max(ymin,std::min(ymax,b)));
+  };
+  // Refine curves in screen space. Bound extra evaluations so a function
+  // oscillating about a singularity cannot monopolize the UI thread.
+  int refinements=samples;
+  const auto segment=[&](const auto &self,double left,double a,double right,double b,int depth)->void {
+    const bool endpoints=std::isfinite(a)&&std::isfinite(b);
+    const bool visible=endpoints&&std::max(a,b)>=ymin&&std::min(a,b)<=ymax;
+    if(!verticalTolerance&&(!visible||std::fabs(b-a)>span*.7))return;
+    const double midX=(left+right)/2,mid=curve.evaluate(midX);
+    const bool middle=std::isfinite(mid);
+    const auto error=std::fabs(mid-(a+b)/2);
+    const bool continuous=endpoints&&middle&&std::fabs(b-a)<=span*.7;
+    if(continuous&&error<=(verticalTolerance?verticalTolerance:span*.16)) {
+      if(visible)emit(left,a,right,b);
+      return;
+    }
+    const bool inFrame=middle&&mid>=ymin&&mid<=ymax;
+    if(depth&&refinements>0&&(visible||inFrame||(!endpoints&&middle))) {
+      --refinements;
+      self(self,left,a,midX,mid,depth-1);
+      self(self,midX,mid,right,b,depth-1);
+    } else if(continuous&&visible&&error<=span*.16)emit(left,a,right,b);
+  };
   auto left=range.x0,a=curve.evaluate(left);
   for(int i=1;i<=samples;++i) {
     const auto right=range.x0+step*i,b=curve.evaluate(right);
-    if(std::isfinite(a)&&std::isfinite(b)&&std::fabs(b-a)<=span*.7&&
-       std::max(a,b)>=ymin&&std::min(a,b)<=ymax) {
-      const auto middle=curve.evaluate((left+right)/2);
-      if(std::isfinite(middle)&&std::fabs(middle-(a+b)/2)<=span*.16) {
-        auto clip=[&](double x,double y) {
-          const auto edge=std::max(ymin,std::min(ymax,y));
-          return y==edge?x:left+(right-left)*(edge-a)/(b-a);
-        };
-        visit(clip(left,a),std::max(ymin,std::min(ymax,a)),clip(right,b),std::max(ymin,std::min(ymax,b)));
-      }
-    }
+    segment(segment,left,a,right,b,verticalTolerance?3:0);
     left=right;a=b;
   }
 }
