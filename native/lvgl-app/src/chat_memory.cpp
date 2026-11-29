@@ -51,6 +51,11 @@ auto findEntry(Json &entries,const std::string &id) -> Json::iterator {
 }
 }
 
+bool chatMemoryEnabled(const Json &settings) {
+  const auto enabled=settings.find(ChatMemoryEnabledKey);
+  return enabled==settings.end()||!enabled->is_boolean()||enabled->get<bool>();
+}
+
 std::string normalizeMemoryText(const std::string &text) {
   if(text.size()>512||text.find('\n')!=std::string::npos||text.find('\r')!=std::string::npos||
      std::any_of(text.begin(),text.end(),[](unsigned char c){return c<32||c==127;})||sensitive(text))

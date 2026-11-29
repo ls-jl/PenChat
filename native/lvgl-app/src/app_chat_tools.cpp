@@ -5,7 +5,6 @@
 
 namespace penchat {
 namespace {
-constexpr const char *MemoryEnabled = "chat_memory_enabled";
 constexpr const char *ImageSettings = "image_generation";
 std::string imageShape(const std::string &shape) {
   return shape=="wide"?"横图":shape=="tall"?"竖图":"方图";
@@ -15,15 +14,15 @@ std::string imageShape(const std::string &shape) {
 void App::chatMemoryPage() {
   pageHeader("跨会话记忆");
   const auto settings=db_.settings();
-  const bool enabled=settings.value(MemoryEnabled,false);
+  const bool enabled=chatMemoryEnabled(settings);
   const int inset=uiMetrics_.dp(12),width=layout().contentWidth()-2*inset;
   const int pitch=settingsRowHeight()+uiMetrics_.dp(8);
   int y=uiMetrics_.dp(8);
-  settingsRow("memory_enabled","跨会话记忆",enabled?"聊天模型可读取和管理":"已关闭 · 已存记忆仍可管理",
+  settingsRow("memory_enabled","跨会话记忆",enabled?"开启 · 聊天模型可读取和管理":"关闭 · 保留已有记忆",
     inset,y,width,[this,enabled] {
-      if(enabled) {db_.setting(MemoryEnabled,false);build();return;}
+      if(enabled) {db_.setting(ChatMemoryEnabledKey,false);build();return;}
       const auto config=db_.settings();
-      if(config.value("chat_memory_notice",false)) {db_.setting(MemoryEnabled,true);build();return;}
+      if(config.value("chat_memory_notice",false)) {db_.setting(ChatMemoryEnabledKey,true);build();return;}
       modal("开启跨会话记忆","本机聊天会共享这份记忆。相关条目会作为参考资料发送给当前聊天服务商。"
         "模型可以保存、修改和忘记记忆，你也可以在这里管理它们，或在单个聊天中暂停。");
       auto layer=modal_;
@@ -35,6 +34,10 @@ void App::chatMemoryPage() {
       primary(action);chatToolConfirmation_=action;
     },enabled);
   y+=pitch;
+  auto note=label(pageContent_,"相关记忆会作为参考资料发送给当前聊天服务商。可在单个会话中暂停。",
+    inset,y,width,UiFont::FormNote,theme::palette().muted);
+  lv_obj_update_layout(note);
+  y+=lv_obj_get_height(note)+uiMetrics_.dp(12);
   settingsRow("memory_add","添加记忆","保存一条可在其他聊天使用的事实或偏好",
     inset,y,width,[this] {editMemory(Json::object());});
   y+=pitch;
@@ -72,50 +75,84 @@ void App::editMemory(const Json &entry) {
 }
 
 void App::imageGenerationPage() {
-  pageHeader("文生图");
+  pageHeader("文生图 API");
   auto config=db_.settings().value(ImageSettings,Json::object());
   if(!config.is_object())config=Json::object();
-  const auto id=config.value("provider",std::string());
-  const auto providers=db_.query("SELECT id,name,base_url FROM providers WHERE enabled=1 ORDER BY created_at");
-  std::string providerName="未选择";
-  std::vector<std::pair<std::string,std::string>> choices{{"","取消配置"}};
-  for(const auto &provider:providers) {
-    choices.emplace_back(provider.at("id").get<std::string>(),provider.at("name").get<std::string>());
-    if(provider.at("id")==id)providerName=provider.at("name").get<std::string>();
-  }
-  const int inset=uiMetrics_.dp(12), width=layout().contentWidth()-2*inset;
-  const int pitch=settingsRowHeight()+uiMetrics_.dp(8);
-  int y=uiMetrics_.dp(8);
-  const auto save=[this,config](const std::string &key,const Json &value) {
-    auto next=config;next[key]=value;db_.setting(ImageSettings,next);build();
-  };
-  const auto row=[&](const std::string &key,const std::string &title,const std::string &detail,std::function<void()> fn) {
-    settingsRow(key,title,detail,inset,y,width,std::move(fn));y+=pitch;
-  };
-  row("image_provider","生图服务商",providerName,[this,choices,id,save] {
-    choiceMenu("image_provider",choices,id,[save](const std::string &value){save("provider",value);});
-  });
+  const auto providerId=config.value("provider",std::string());
   const auto protocol=config.value("protocol",std::string("openai"));
-  row("image_protocol","接口",protocol=="gemini"?"Gemini 原生":"OpenAI 兼容",[this,protocol,save] {
+  const auto model=config.value("model",std::string());
+  const auto base=config.value("base_url",std::string());
+  const auto shape=config.value("shape",std::string("square"));
+  const bool automatic=config.value("automatic",false);
+  const auto providers=db_.query("SELECT id,name FROM providers WHERE enabled=1 ORDER BY created_at");
+  std::string providerName;
+  std::vector<std::pair<std::string,std::string>> choices;
+  for(const auto &provider:providers) {
+    const auto id=provider.at("id").get<std::string>();
+    const auto name=provider.at("name").get<std::string>();
+    choices.emplace_back(id,name);
+    if(id==providerId)providerName=name;
+  }
+  if(!providerId.empty()&&!choices.empty())choices.emplace_back("","清除服务商选择");
+
+  const auto geometry=layout();
+  const auto flow=uiMetrics_.form();
+  const int inset=flow.inset,width=std::max(1,geometry.contentWidth()-2*inset);
+  const int pitch=settingsRowHeight()+flow.settingsGap;
+  const bool twoColumns=geometry.category()==LayoutClass::WideLandscape&&width>=uiMetrics_.dp(480);
+  const int column=twoColumns?(width-flow.columnGap)/2:width;
+  int y=flow.settingsTop,index=0;
+  const auto section=[&](const std::string &id,const std::string &caption) {
+    if(twoColumns&&index%2)y+=pitch;
+    index=0;
+    auto heading=label(pageContent_,caption,inset+uiMetrics_.settings().inset,y,width,
+      UiFont::Detail,theme::palette().muted);
+    const auto height=std::max(flow.sectionMinimum,int(font(uiMetrics_.fontSize(UiFont::Detail))->line_height));
+    lv_obj_set_height(heading,height);
+    settingsGroups_.emplace_back(id,heading);
+    y+=height+flow.settingsGap;
+  };
+  const auto save=[this](const std::string &key,const Json &value) {
+    auto next=db_.settings().value(ImageSettings,Json::object());
+    if(!next.is_object())next=Json::object();
+    if(next.contains(key)&&next.at(key)==value)return;
+    next[key]=value;
+    db_.setting(ImageSettings,next);
+    build();
+  };
+  const auto row=[&](const std::string &key,const std::string &title,const std::string &detail,
+                     std::function<void()> action) {
+    const bool right=twoColumns&&index%2;
+    settingsRow(key,title,detail,inset+(right?column+flow.columnGap:0),y,column,std::move(action));
+    ++index;
+    if(!twoColumns||right)y+=pitch;
+  };
+  section("image_api","接口配置");
+  const std::string providerDetail=!providerName.empty()?providerName:choices.empty()?"前往模型管理添加服务商":
+    providerId.empty()?"请选择服务商 · 使用其 API Key":"原服务商不可用，请重新选择";
+  row("image_provider","服务商",providerDetail,[this,choices,providerId,save] {
+    if(choices.empty()) {show("provider");return;}
+    choiceMenu("image_provider",choices,providerId,[save](const std::string &value){save("provider",value);});
+  });
+  row("image_protocol","API 协议",protocol=="gemini"?"Gemini 原生":"OpenAI 兼容",[this,protocol,save] {
     choiceMenu("image_protocol",{{"openai","OpenAI 兼容"},{"gemini","Gemini 原生"}},protocol,
       [save](const std::string &value){save("protocol",value);});
   });
-  const auto model=config.value("model",std::string());
-  row("image_model","图片模型",model.empty()?"填写服务商提供的模型名称":model,[this,model,save] {
-    edit(model,"图片模型名称",[save](const std::string &value){save("model",value);},128);
+  row("image_model","图片模型",model.empty()?"必填 · 服务商提供的模型 ID":model,[this,model,save] {
+    edit(model,"输入图片模型 ID",[save](const std::string &value){save("model",value);},128);
   });
-  const auto base=config.value("base_url",std::string());
-  row("image_url","生图 Base URL",base.empty()?"沿用服务商地址":base,[this,base,save] {
-    edit(base,"留空则使用服务商的 Base URL",[save](const std::string &value){save("base_url",value);},512);
+  row("image_url","API 地址",base.empty()?"沿用服务商地址 · 可单独填写":base,[this,base,save] {
+    edit(base,"填写 HTTPS 接口地址，留空则沿用服务商地址",
+      [save](const std::string &value){save("base_url",value);},512);
   });
-  const auto shape=config.value("shape",std::string("square"));
+  y+=flow.settingsGap;
+  section("image_options","生成选项");
   row("image_shape","画幅",imageShape(shape),[this,shape,save] {
-    choiceMenu("image_shape",{{"square","方图"},{"wide","横图"},{"tall","竖图"}},shape,
+    choiceMenu("image_shape",{{"square","方图 · 1:1"},{"wide","横图 · 3:2"},{"tall","竖图 · 2:3"}},shape,
       [save](const std::string &value){save("shape",value);});
   });
-  const bool automatic=config.value("automatic",false);
-  row("image_approval","调用确认",automatic?"允许模型直接生成":"每次确认提示词",[this,automatic,save] {
-    choiceMenu("image_approval",{{"ask","每次确认提示词"},{"auto","允许模型直接生成"}},
+  row("image_approval","生成前确认",automatic?"明确要求生图时可直接调用":"每次确认提示词和画幅",[this,automatic,save] {
+    choiceMenu("image_approval",{{"ask","每次确认"},{"auto","明确要求时直接生成"}},
       automatic?"auto":"ask",[save](const std::string &value){save("automatic",value=="auto");});
   });
 }
@@ -198,7 +235,7 @@ bool App::chatToolEvent(const Event &event) {
   if(event.type=="memory_enable_confirm") {
     if(view_=="chat_memory"&&modal_) {
       lv_obj_delete(modal_);
-      db_.setting("chat_memory_notice",true);db_.setting(MemoryEnabled,true);build();
+      db_.setting("chat_memory_notice",true);db_.setting(ChatMemoryEnabledKey,true);build();
     }
     return true;
   }

@@ -45,6 +45,9 @@ int main() {
   cancel=true;
   rejects([&]{renderFunctionPlot(graph,cancel);});
 
+  check(chatMemoryEnabled(Json::object()),"memory should default to on");
+  check(!chatMemoryEnabled({{ChatMemoryEnabledKey,false}}),"explicit opt-out must persist");
+  check(chatMemoryEnabled({{ChatMemoryEnabledKey,"invalid"}}),"invalid setting should use default");
   Json entries=Json::array();
   changeMemory(entries,"add","","I prefer short answers",false,"message_fixture");
   changeMemory(entries,"add","","Use kilometres",true);

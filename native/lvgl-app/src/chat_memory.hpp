@@ -3,6 +3,8 @@
 
 namespace penchat {
 constexpr const char *ChatMemoryKey = "chat_memory";
+constexpr const char *ChatMemoryEnabledKey = "chat_memory_enabled";
+bool chatMemoryEnabled(const Json &settings);
 void validateChatMemory(const Json &entries);
 Json chatMemoryEntries(const Json &settings);
 std::string normalizeMemoryText(const std::string &text);

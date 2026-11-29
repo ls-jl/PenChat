@@ -115,10 +115,13 @@ def artifacts(path):
     with sqlite3.connect(path/'penchat.db') as db:
         return db.execute('select stored_path,mime_type,width,height from message_assets order by created_at').fetchall()
 
-def memory(path):
+def setting_value(path,key,default=None):
     with sqlite3.connect(path/'penchat.db') as db:
-        row=db.execute("select value_json from app_settings where key='chat_memory'").fetchone()
-        return json.loads(row[0]) if row else []
+        row=db.execute('select value_json from app_settings where key=?',(key,)).fetchone()
+        return json.loads(row[0]) if row else default
+
+def memory(path):
+    return setting_value(path,'chat_memory',[])
 
 def app_for(path,w=960,h=266,**options):
     return Native(BINARY,path,official_adapter=False,screen={'width':w,'height':h},**options)
@@ -434,10 +437,12 @@ def test_memory(server):
         path=Path(directory)
         original='我喜欢简短回答'
         reset(server,'chat',[('memory_change',{'operation':'add','text':original,'evidence':original})])
-        fixture(path,server.server_port,'chat',original,chat_memory_enabled=True)
+        fixture(path,server.server_port,'chat',original)
         app=app_for(path)
         try:
             send(app);assert done(app)[1]=='complete'
+            assert 'memory_search' in tools(server.chat[0],'chat')
+            assert setting_value(path,'chat_memory_enabled') is None
             saved=memory(path)
             assert len(saved)==1 and saved[0]['text']==original and saved[0]['source']=='model'
             assert saved[0]['source_message']
@@ -507,6 +512,16 @@ def test_memory(server):
                 app.close()
 
 def test_tool_settings(server):
+    from choice_ui import select
+
+    def enter_field(app, name, value):
+        app.setting(name)
+        wait_for(lambda:app.diag()['editor']['active'])
+        app.editor_action('official')
+        request=app.receive('keyboard.open')
+        app.send('keyboard.result',requestId=request['requestId'],confirmed=True,text=value)
+        wait_for(lambda:not app.diag()['editor']['active'])
+
     for w,h in ((960,266),(640,260),(568,1210)):
         with tempfile.TemporaryDirectory(dir=OUT) as directory:
             path=Path(directory)
@@ -515,34 +530,61 @@ def test_tool_settings(server):
             try:
                 app.open_settings();app.setting('chat_memory')
                 wait_for(lambda:app.diag()['view']=='chat_memory')
+                assert app.diag()['settings']['rows']['memory_enabled']['checked']
+                app.setting('memory_enabled')
+                wait_for(lambda:not app.diag()['settings']['rows']['memory_enabled']['checked'])
+                assert setting_value(path,'chat_memory_enabled') is False
+                app.close()
+                app=app_for(path,w,h)
+                app.open_settings();app.setting('chat_memory')
+                wait_for(lambda:app.diag()['view']=='chat_memory')
                 assert not app.diag()['settings']['rows']['memory_enabled']['checked']
                 app.setting('memory_enabled')
                 state=wait_for(lambda:(d if (d:=app.diag())['chat_tool_confirmation'] else None))
                 app.tap(*center(state['chat_tool_confirmation']))
                 wait_for(lambda:app.diag()['settings']['rows']['memory_enabled']['checked'])
-                app.setting('memory_add')
-                wait_for(lambda:app.diag()['editor']['active'])
-                app.editor_action('official')
-                request=app.receive('keyboard.open')
-                app.send('keyboard.result',requestId=request['requestId'],confirmed=True,text='Prefer metric units')
+                enter_field(app,'memory_add','Prefer metric units')
                 wait_for(lambda:bool(memory(path)))
                 entry=memory(path)[0]
                 assert entry['text']=='Prefer metric units' and entry['source']=='user'
                 capture(app,OUT/f'memory-settings-{w}.png')
                 app.setting('memory:'+entry['id'])
-                from choice_ui import select
                 select(app,'forget')
                 wait_for(lambda:not memory(path))
                 app.to_chat()
                 app.open_settings();app.setting('image_generation')
                 wait_for(lambda:app.diag()['view']=='image_generation')
+                panel=app.diag()['settings']
+                assert [g['id'] for g in panel['groups']]==['image_api','image_options']
+                first=panel['rows']['image_provider']['bounds']
+                second=panel['rows']['image_protocol']['bounds']
+                if w==960:
+                    assert first[1]==second[1] and first[2]<second[0]
+                else:
+                    assert first[0]==second[0] and first[3]<second[1]
+                capture(app,OUT/f'image-api-settings-{w}.png')
+                app.setting('image_provider');select(app,'img')
+                app.setting('image_protocol');select(app,'gemini')
+                enter_field(app,'image_model','image-fixture')
+                enter_field(app,'image_url','https://example.org/v1beta')
+                app.setting('image_shape');select(app,'wide')
                 app.setting('image_approval');select(app,'auto')
-                with sqlite3.connect(path/'penchat.db') as db:
-                    config=db.execute("select value_json from app_settings where key='image_generation'").fetchone()
-                assert json.loads(config[0])['automatic'] is True
+                assert setting_value(path,'image_generation')=={
+                    'provider':'img','protocol':'gemini','model':'image-fixture',
+                    'base_url':'https://example.org/v1beta','shape':'wide','automatic':True}
                 capture(app,OUT/f'image-settings-{w}.png')
             finally:
                 app.close()
+
+    with tempfile.TemporaryDirectory(dir=OUT) as directory:
+        app=app_for(Path(directory),seed_model=False)
+        try:
+            app.open_settings();app.setting('image_generation')
+            wait_for(lambda:app.diag()['view']=='image_generation')
+            app.setting('image_provider')
+            wait_for(lambda:app.diag()['view']=='provider')
+        finally:
+            app.close()
 
 
 if __name__=='__main__':

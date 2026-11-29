@@ -1,5 +1,6 @@
 #include "device_profile.h"
 #include "app.hpp"
+#include "chat_memory.hpp"
 #include "menu_action.hpp"
 #include "attachment_layout.hpp"
 #include "icons.hpp"
@@ -73,7 +74,7 @@ void App::toggleAttachments() {
   names.push_back(webEnabled(sessionPreferences_, db_.settings()) ? "联网搜索 · 已开启"
                                                                   : "联网搜索 · 已关闭");
   icons.push_back("globe");
-  if(db_.settings().value("chat_memory_enabled",false)) {
+  if(chatMemoryEnabled(db_.settings())) {
     ids.push_back("memory_pause");
     names.push_back(sessionPreferences_.value("memory_paused",false)?"恢复本会话记忆":"暂停本会话记忆");
     icons.push_back("settings");

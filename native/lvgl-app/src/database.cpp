@@ -713,11 +713,11 @@ void Database::updateMessage(const std::string &id, const std::string &t,
           Json nextMemory;
           try {
             const auto memoryConfig=query("SELECT key,value_json FROM app_settings WHERE key IN (?,?)",
-              {"chat_memory_enabled",ChatMemoryKey});
+              {ChatMemoryEnabledKey,ChatMemoryKey});
             Json config=Json::object();
             for(const auto &row:memoryConfig)config[row.at("key").get<std::string>()]=
               Json::parse(row.at("value_json").get<std::string>());
-            if(config.value("chat_memory_enabled",false)&&
+            if(chatMemoryEnabled(config)&&
                !sessionPreferences(rows[0]["session_id"].get<std::string>()).value("memory_paused",false)) {
               auto current=chatMemoryEntries(config);
               const auto &change=metadata.at("_memory_change");

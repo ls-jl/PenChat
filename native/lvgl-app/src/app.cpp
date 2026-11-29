@@ -2508,7 +2508,7 @@ void App::settingsPage() {
   row("plot_enabled","本地函数绘图",config.value("plot_enabled",true)?"允许模型绘图":"已关闭",[this]{
     db_.setting("plot_enabled",!db_.settings().value("plot_enabled",true));build();
   },config.value("plot_enabled",true));
-  row("chat_memory","跨会话记忆",config.value("chat_memory_enabled",false)?"已开启 · 管理记忆":"已关闭",
+  row("chat_memory","跨会话记忆",chatMemoryEnabled(config)?"已开启 · 管理记忆":"已关闭",
       [this]{show("chat_memory");});
   row("image_generation","文生图","图片模型、服务商和调用确认",[this]{show("image_generation");});
 
@@ -2990,7 +2990,7 @@ void App::sendPrepared(Json model, Json input, const std::string &retryId,
   try {
     validateToolModel(model);
     model["plot_enabled"]=toolSettings.value("plot_enabled",true);
-    model["memory_enabled"]=toolSettings.value("chat_memory_enabled",false)&&
+    model["memory_enabled"]=chatMemoryEnabled(toolSettings)&&
         !sessionPreferences_.value("memory_paused",false);
     model["memory_writable"]=retryId.empty()&&hasChatText(draft);
     model["image_generation_enabled"]=retryId.empty()&&hasChatText(draft);
