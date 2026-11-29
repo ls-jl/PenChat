@@ -18,6 +18,14 @@ int main() {
   const auto y02 = scanProfile("Rockchip RK3562 Y02 LP4 V10 Board", "m00_f_sc035gs 5-0030");
   assert(orange.id == "orange-sc2356" && orange.width == 496 && orange.height == 360);
   assert(y02.id == "y02-sc035gs" && y02.width == 640 && y02.height == 480);
+  const auto y02Variant=scanProfile("Rockchip RK3562 Y02-1 LP4 V10 Board", "m00_f_sc2356 5-0030\n");
+  assert(y02Variant.id=="y02-1-sc2356" && y02Variant.width==640 && y02Variant.height==360);
+  assert(y02Variant.capture.startup==StartupPolicy::StandardFirst && !y02Variant.gatesExposure());
+  assert(y02Variant.capture.nodes==NodePolicy::RkIspPaths && y02Variant.capture.candidates.size()==1);
+  assert(y02Variant.capture.candidates.front()==std::make_pair(std::string("/dev/video23"),std::string("rkisp_selfpath")));
+  assert(y02Variant.optics.calibration==CalibrationKind::Neutral && y02Variant.optics.version!=y02.optics.version);
+  assert(y02Variant.inference.runtime==RuntimeKind::PrivateRknn && y02Variant.inference.compatibility==RuntimeCompatibility::None);
+  assert(y02Variant.light==ScanLight::ConfiguredGpio && y02Variant.boardIo.gpioOwnership==GpioOwnership::TrackExport);
   assert(sensorRegion(y02).width==640&&sensorRegion(y02).height==480);
   assert(sensorRegion(orange).width==496&&sensorRegion(orange).height==360);
   const auto y07=scanProfile("Rockchip RK3562 Y07 LP4 V10 Board","sc2356");
@@ -69,6 +77,8 @@ int main() {
   assert(!scanProfile("Rockchip RK3562 ORANGE LP4 V10 Board", "sc035gs").supported());
   assert(!scanProfile("Rockchip RK3562 Y07 LP4 Board", "sc035gs").supported());
   assert(!scanProfile("Rockchip RK3562 Y02-1 LP4 Board", "sc035gs").supported());
+  assert(!scanProfile("Rockchip RK3562 Y02-1 LP4 Board", "m00_f_sc2356x 5-0030").supported());
+  assert(!scanProfile("Rockchip RK3562 Y02-10 LP4 Board", "m00_f_sc2356 5-0030").supported());
   assert(!scanProfile("unknown", "sc2356").supported());
   assert(!scanProfile("Rockchip RK3562 Y02 LP4 V10 Board", "").supported());
   auto melon=scanProfile("Rockchip RK3562 MELON LP4 V10 Board","m00_b_ov7251 5-0060");
@@ -99,6 +109,11 @@ int main() {
   }
   assert(scanProfileById("y02-sc035gs").width==640 && !scanProfileById("unknown").supported());
   using Json=nlohmann::json;
+  const Json y02VariantKeys={{"RK3562_Y02-1_V0",{{"head_key_id","led_control"},
+    {"head_key_code","134"},{"home_key_id","adc-keys"},{"home_key_code","102"}}}};
+  const Json y02VariantLeds={{"RK3562_Y02-1_V0",{{"ir_gpio_number","43"},{"white_gpio_number","44"}}}};
+  const auto y02VariantConfigured=boardConfig(y02Variant,y02VariantKeys,y02VariantLeds);
+  assert(y02VariantConfigured.gpio==43 && y02VariantConfigured.keyCode==134 && y02VariantConfigured.homeCode==102);
   const Json s6keys={{"Plum_V0",{{"head_key_id","platform-led_control-event"},
     {"head_key_code","134"},{"home_key_code","139"}}}};
   const Json s6leds={{"Plum_V0",{{"ir_gpio_number","491"},{"white_gpio_number","492"}}}};
@@ -120,18 +135,18 @@ int main() {
   invalid=leds;invalid["RK3562_Melon_V0"]["ir_gpio_number"]="-1";rejected(keys,invalid);
   invalid=leds;invalid["RK3562_Melon_V0"]["ir_gpio_number"]="44";rejected(keys,invalid);
   unsigned quick=0,waits=0;
-  startOv7251([&](unsigned ms){assert(ms==2000);++waits;return StartupFrames::Stable;},[&]{++quick;});
+  awaitStandardFrames([&](unsigned ms){assert(ms==2000);++waits;return StartupFrames::Stable;},[&]{++quick;});
   assert(waits==1 && quick==0);
-  waits=0;startOv7251([&](unsigned){return ++waits==1?StartupFrames::None:StartupFrames::Stable;},[&]{++quick;});
+  waits=0;awaitStandardFrames([&](unsigned){return ++waits==1?StartupFrames::None:StartupFrames::Stable;},[&]{++quick;});
   assert(waits==2 && quick==1);
   for(auto state:{StartupFrames::None,StartupFrames::Unstable}) {
     waits=quick=0;bool failed=false;
-    try{startOv7251([&](unsigned){++waits;return state;},[&]{++quick;});}catch(...){failed=true;}
+    try{awaitStandardFrames([&](unsigned){++waits;return state;},[&]{++quick;});}catch(...){failed=true;}
     assert(failed && waits==(state==StartupFrames::None?2u:1u) && quick==(state==StartupFrames::None?1u:0u));
   }
   waits=quick=0;
   try {
-    startOv7251([&](unsigned)->StartupFrames {++waits;throw std::runtime_error("bad NV12 frame");},[&]{++quick;});
+    awaitStandardFrames([&](unsigned)->StartupFrames {++waits;throw std::runtime_error("bad NV12 frame");},[&]{++quick;});
     assert(false);
   } catch(const std::runtime_error &) {assert(waits==1 && quick==0);}
   std::cout << "Scanner board/sensor profiles: explicit full-resolution capture and unknown/mismatch rejection passed\n";

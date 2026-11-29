@@ -157,15 +157,15 @@ Json scanLeaseSnapshot() {
     for(const auto &v:profile.capture.candidates) {
       auto saved=savedVideo(v.first,v.second.c_str());if(!saved.is_null())j["video_formats"].push_back(saved);
     }
-    require(!j["video_formats"].empty(),"MELON ISP capture unavailable");
+    require(!j["video_formats"].empty(),"scan ISP capture unavailable");
     const auto gpio="/sys/class/gpio/gpio"+std::to_string(profile.gpio);
     j["gpio_export_marker"]="/tmp/penchat-scan-gpio-" PENCHAT_APP_ID "-"+std::to_string(getpid())+"-"+
       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     j["gpio_number"]=profile.gpio;j["gpio_existed"]=access(gpio.c_str(),F_OK)==0;
     if(j["gpio_existed"].get<bool>()) {
       j["gpio_value"]=read(gpio+"/value");j["gpio_direction"]=read(gpio+"/direction");
-      require(j["gpio_direction"]=="out\n","MELON scan GPIO is not an output");
-      require(j["gpio_value"]=="0\n" || j["gpio_value"]=="1\n","MELON scan GPIO state unavailable");
+      require(j["gpio_direction"]=="out\n","scan GPIO is not an output");
+      require(j["gpio_value"]=="0\n" || j["gpio_value"]=="1\n","scan GPIO state unavailable");
     }
   } else {
     auto saved=savedVideo(profile.videoNode);require(!saved.is_null(),"system capture preparing");
