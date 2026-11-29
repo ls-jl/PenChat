@@ -73,11 +73,8 @@ inline Identity identify(const std::string &model,const std::string &compatible=
     if(finish==std::string::npos)break;
     start=finish+1;
   }
-  if(result.family==Family::Unknown)return modelIdentity(model);
-  if(result.soc.empty()&&result.family!=Family::Ambiguous) {
-    const auto board=modelIdentity(model);
-    if(board.family==result.family)result.soc=board.soc;
-  }
-  return result;
+  // Keep the compatible SoC when both properties agree. A recognized model
+  // from another family still makes the identity unsafe to use.
+  return mergeIdentity(result,modelIdentity(model));
 }
 } }
