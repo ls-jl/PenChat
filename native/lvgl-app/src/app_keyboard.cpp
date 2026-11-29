@@ -578,8 +578,15 @@ void App::editorBuild() {
     lv_obj_set_style_radius(panel,layouts?(layout.portrait?popupStyle.portraitMenuRadius:popupStyle.menuRadius):popupStyle.radius,0);
     lv_obj_set_scrollable(panel,layouts);lv_obj_set_scroll_dir(panel,LV_DIR_VER);
     lv_obj_set_scroll_elastic(panel,false);lv_obj_set_scroll_chain_ver(panel,false);
-    if(layouts)stylePopupPanel(panel,layout.portrait);
     if(layouts) {
+      stylePopupPanel(panel,layout.portrait);
+      lv_obj_set_scrollbar_mode(panel,LV_SCROLLBAR_MODE_AUTO);
+      lv_obj_set_style_width(panel,editorMetrics().dp(3),LV_PART_SCROLLBAR);
+      lv_obj_set_style_bg_color(panel,lv_color_hex(theme::palette().muted),LV_PART_SCROLLBAR);
+      lv_obj_set_style_bg_opa(panel,LV_OPA_COVER,LV_PART_SCROLLBAR);
+      lv_obj_set_style_radius(panel,editorMetrics().dp(2),LV_PART_SCROLLBAR);
+      lv_obj_set_style_pad_right(panel,editorMetrics().dp(3),LV_PART_SCROLLBAR);
+      lv_obj_set_style_pad_ver(panel,editorMetrics().dp(6),LV_PART_SCROLLBAR);
       for(size_t i=0;i<layoutItems.size();++i) {
         const auto &command=layoutItems[i].second;
         const int itemHeight=rowHeight-(layout.portrait?editorMetrics().dp(8):editorMetrics().dp(4));
