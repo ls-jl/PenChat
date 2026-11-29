@@ -82,7 +82,8 @@ def run(w,h):
             shot(a,f'{w}-staged-branch')
             # New album images stay private/in-memory until Send, even with auto-send enabled.
             a.tap(128,h-34);a.tap(220,82);t.wait_for(lambda:a.diag()['view']=='album')
-            a.tap(200,98);t.wait_for(lambda:a.diag()['view']=='chat' and not a.diag()['modal'])
+            photo=t.wait_for(lambda:next((tile for tile in a.diag()['album'].get('tiles',[]) if tile['loaded']),None))
+            button(a,photo['bounds']);t.wait_for(lambda:a.diag()['view']=='chat' and not a.diag()['modal'])
             assert a.diag()['message_interactions']['images']==2 and rows(p)==original
             time.sleep(.3)
             photo=next(v for v in a.diag()['chat_images'] if 20<=v['y']+v['height']//2<h-58)

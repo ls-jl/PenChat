@@ -3,7 +3,7 @@
 #include "common.hpp"
 #include "markdown.hpp"
 #include "photo_orientation.hpp"
-#include <set>
+#include <map>
 namespace penchat {
 struct ImageFrame {
   int width = 0, height = 0, rotation = 0;
@@ -16,13 +16,16 @@ class Images {
     std::string path, key;
     int width, height;
     bool upscale;
+    uint64_t id;
   };
   std::mutex mutex_;
   std::condition_variable condition_;
   std::deque<Request> queue_;
   std::map<std::string, std::shared_ptr<ImageFrame>> cache_;
   std::deque<std::string> order_;
-  std::set<std::string> pending_;
+  std::map<std::string,uint64_t> pending_;
+  uint64_t nextRequest_=0;
+  bool current(const Request &request) const;
   size_t bytes_ = 0;
   bool stopped_ = false;
   std::atomic<bool> cancel_{false};
@@ -36,7 +39,8 @@ public:
   ~Images();
   void stop();
   std::string request(const std::string &path, int width, int height,
-                      bool upscale = false);
+                      bool upscale = false, bool transient = false);
+  void discard(const std::string &key);
   std::shared_ptr<ImageFrame> get(const std::string &key);
   bool failed(const std::string &key);
   void retry(const std::string &path);

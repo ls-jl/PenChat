@@ -27,6 +27,7 @@
 #include "theme.hpp"
 #include "popup_style.hpp"
 #include <map>
+#include <future>
 #include <set>
 namespace penchat {
 class App {
@@ -588,7 +589,15 @@ class App {
   void pullSensitivityPicker();
   int pullStartX_ = 0, pullStartY_ = 0, pullProgress_ = 0,
       pullVisualOrigin_ = 0;
-  int albumPage_ = 0;
+  struct AlbumItem { int64_t created; std::string path,preview; };
+  struct AlbumTile { lv_obj_t *holder,*image; std::string request; };
+  std::vector<AlbumItem> albumItems_;
+  std::map<size_t,AlbumTile> albumTiles_;
+  std::future<std::vector<AlbumItem>> albumIndex_;
+  std::atomic<bool> albumCancel_{false};
+  bool albumLoaded_=false,albumIndexFailed_=false;
+  lv_obj_t *albumGrid_=nullptr;
+  int albumColumns_=1,albumColumnPitch_=0,albumRowPitch_=0,albumGap_=0;
   std::vector<std::string> modelNames_;
   lv_obj_t *box(lv_obj_t *parent, int x, int y, int w, int h,
                 uint32_t color = theme::palette().background);
@@ -746,6 +755,11 @@ class App {
   lv_obj_t *cropShades_[4] = {};
 
   void albumPage();
+  void albumTick();
+  void paintAlbum();
+  void clearAlbumTiles();
+  void selectAlbumTile();
+  Json albumDiagnostic() const;
   void renderMessages(bool bottom, bool cached = false);
   void renderMessageRows(lv_obj_t *parent,const Json &messages,const std::string &source,
                          int width,bool readOnly,int lastAssistant,int64_t questionSeq, bool liveOnly=false);

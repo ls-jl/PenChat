@@ -25,6 +25,7 @@
 #include <dirent.h>
 #include <iostream>
 #include <sys/stat.h>
+#include <tuple>
 #include <unistd.h>
 namespace penchat {
 namespace {
@@ -63,10 +64,7 @@ bool retryableStatus(const std::string &status) {
 bool hasText(const std::string &text) {
   return hasChatText(text);
 }
-std::string basename(const std::string &p) {
-  auto slash = p.rfind('/');
-  return p.substr(slash == std::string::npos ? 0 : slash + 1);
-}
+
 } // namespace
 App::App(Database &db, Bridge &bridge, Display &display, Input &input,
          const Screen &s, std::string workspace, std::string dataDir,
@@ -715,6 +713,7 @@ bool App::chatTouch(int x, int y, bool pressed) {
   return pressed && pullCandidate_ && !began;
 }
 void App::clear() {
+  clearAlbumTiles();albumGrid_=nullptr;
   if(modal_)lv_obj_delete(modal_);
   stopOfficialReaderGlide();
   chatBottomState_.pause();
@@ -957,6 +956,7 @@ void App::build() {
   }
   builtView_ = view_;
   chatLayout_ = false;
+  if(view_=="album")paintAlbum();
   syncScanner();
   if (view_=="archive_chat" || (view_=="transfer" && transferScreen_.compare(0,7,"format_")==0))paintVisible();
   if (editorRoot_) {editorViewport();editorSyncText();lv_obj_move_foreground(editorRoot_);if(attachments_&&popupKind_=="attachments")lv_obj_move_foreground(attachments_);}
@@ -974,6 +974,11 @@ void App::show(const std::string &view) {
   if ((view_ == "web_source" || view_ == "web_details") && view != "web_source")
     cancelWebReader();
   if(view_=="image_models"&&view!=view_)cancelImageModelFetch();
+  if(view_=="album"&&view!=view_) {
+    albumCancel_=true;
+    albumLoaded_=albumIndexFailed_=false;
+    albumItems_.clear();
+  }
   if (view_ == "feedback" && view != view_ && feedback_) feedback_->request("keys.cancel");
   if (view_ == "session_info" && view != view_) {
     ++sessionInfoGeneration_; sessionInfoPending_ = false;
@@ -2329,7 +2334,6 @@ std::string App::pageKey() const {
   if (view_ == "provider") return view_ + ":" + (providerForm_.empty() ? "list" : providerForm_.value("id",std::string("new")));
   if (view_ == "model") return view_ + ":" + modelForm_.value("id",std::string());
   if (view_ == "preset_edit") return view_ + ":" + presetForm_.value("id",std::string());
-  if (view_ == "album") return view_ + ":" + std::to_string(albumPage_);
   if (view_ == "archives") return view_ + ":" + std::to_string(archiveOffset_);
   if (view_ == "archive_chat")return view_+":"+archiveReaderId_+":"+std::to_string(archiveReaderOffset_);
   return view_;
@@ -2864,75 +2868,150 @@ void App::cameraPage() {
   status_=label(preview,cameraError_.empty()?"相机启动中…":cameraError_,uiMetrics_.dp(12),layout().portrait()?layout().safeTop()+uiMetrics_.dp(56):uiMetrics_.dp(12),lv_obj_get_width(preview)-uiMetrics_.dp(24),uiMetrics_.fontSize(UiFont::FormCaption),theme::palette().muted);
 }
 void App::albumPage() {
-  int w = layout().contentWidth();
   pageHeader("相册");
-  std::vector<std::pair<int64_t, std::string>> files;
-  for (auto &dir :
-       std::vector<std::string>{join(dataDir_, "DCIM"), "/userdisk/Pictures"}) {
-    DIR *d = opendir(dir.c_str());
-    if (!d)
-      continue;
-    while (auto e = readdir(d)) {
-      std::string n = e->d_name;
-      auto lower = n;
-      std::transform(lower.begin(), lower.end(), lower.begin(),
-                     [](unsigned char c) { return std::tolower(c); });
-      if (lower.find(".jpg") == std::string::npos &&
-          lower.find(".jpeg") == std::string::npos &&
-          lower.find(".png") == std::string::npos &&
-          lower.find(".bmp") == std::string::npos &&
-          lower.find(".webp") == std::string::npos)
-        continue;
-      auto p = join(dir, n);
-      struct stat st;
-      if (!stat(p.c_str(), &st) && S_ISREG(st.st_mode))
-        files.push_back({int64_t(st.st_mtime), p});
+  if(!albumLoaded_) {
+    label(pageContent_,"正在读取相册…",uiMetrics_.dp(16),uiMetrics_.dp(8),layout().contentWidth(),
+          UiFont::FormNote,theme::palette().muted);
+    return;
+  }
+  if(albumItems_.empty()) {
+    emptyState(albumIndexFailed_?"相册读取失败":"相册还是空的",albumIndexFailed_?
+      "可以返回后重新打开相册。":"拍照时选择“加入系统相册”，照片就会显示在这里。");
+    return;
+  }
+  const int inset=uiMetrics_.dp(12);
+  const int width=std::max(1,layout().bodyWidth()-2*inset);
+  albumColumns_=layout().portrait()?std::max(1,width/uiMetrics_.dp(160)):std::min(3,std::max(1,width/uiMetrics_.touchTarget()));
+  albumColumnPitch_=std::max(1,width/albumColumns_);
+  albumGap_=uiMetrics_.dp(8);
+  albumRowPitch_=uiMetrics_.dp(112)+albumGap_;
+  const auto rows=(albumItems_.size()+albumColumns_-1)/albumColumns_;
+  const auto height=std::min<int64_t>(LV_COORD_MAX/2,int64_t(rows)*albumRowPitch_);
+  albumGrid_=box(pageContent_,inset,albumGap_,width,int(height));
+  lv_obj_set_scrollable(albumGrid_,false);
+  lv_obj_set_scroll_elastic(body_,false);
+  lv_obj_add_event_cb(albumGrid_,[](lv_event_t *event) {
+    static_cast<App *>(lv_event_get_user_data(event))->selectAlbumTile();
+  },LV_EVENT_SHORT_CLICKED,this);
+}
+void App::albumTick() {
+  if(albumIndex_.valid()&&albumIndex_.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
+    try {
+      auto items=albumIndex_.get();
+      if(view_=="album"&&!albumCancel_)albumItems_=std::move(items);
+    } catch(const std::exception &) {
+      if(view_=="album"&&!albumCancel_)albumIndexFailed_=true;
     }
-    closedir(d);
+    if(view_=="album"&&!albumCancel_) {albumLoaded_=true;build();}
   }
-  std::map<std::string, std::string> scanPreviews;
-  for (auto &asset : db_.query("SELECT stored_path,display_src,created_at FROM "
-                               "message_assets WHERE source_type='scan'")) {
-    auto path = asset.value("stored_path", std::string());
-    if (!path.empty() && access(path.c_str(), R_OK) == 0) {
-      files.push_back({asset.value("created_at", int64_t(0)) / 1000, path});
-      scanPreviews[path] = stringValue(asset, "display_src");
-    }
-  }
-  std::sort(files.rbegin(), files.rend());
-  int begin = albumPage_ * 12, end = std::min(int(files.size()), begin + 12);
-  for (int i = begin; i < end; ++i) {
-    auto path = files[i].second;
-    const int columns=layout().portrait()?std::max(1,w/uiMetrics_.dp(160)):3;
-    int pos = i - begin, x = uiMetrics_.dp(10) + (pos % columns) * (w / columns), y = uiMetrics_.dp(4) + (pos / columns) * uiMetrics_.dp(145);
-    auto preview =
-        scanPreviews.count(path) ? scanPreviews[path] : std::string();
-    image(pageContent_, preview.empty() ? path : preview, x, y, w / columns - uiMetrics_.dp(15), uiMetrics_.dp(105),
-          [this, path, preview] {
-            Json image = {{"path", path}, {"source", "album"}};
-            if (!preview.empty())
-              image["previewPath"] = preview;
-            attach(image);
-          });
-    auto caption = label(pageContent_, basename(path), x, y + uiMetrics_.dp(108), w / (layout().portrait()?std::max(1,w/uiMetrics_.dp(160)):3) - uiMetrics_.dp(20), uiMetrics_.fontSize(UiFont::FieldTitle));
-    lv_label_set_long_mode(caption, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_height(caption, font(uiMetrics_.fontSize(UiFont::FieldTitle))->line_height);
-    lv_obj_set_style_text_align(caption, LV_TEXT_ALIGN_CENTER, 0);
-  }
-  const int columns=layout().portrait()?std::max(1,w/uiMetrics_.dp(160)):3;
-  int y = uiMetrics_.dp(4) + ((end - begin + columns-1) / columns) * uiMetrics_.dp(145);
-  if (albumPage_)
-    button(pageContent_, "上一页", uiMetrics_.dp(10), y, uiMetrics_.dp(140), uiMetrics_.dp(44), [this] {
-      --albumPage_;
-      build();
+  if(view_!="album")return;
+  if(!albumLoaded_&&!albumIndex_.valid()) {
+    albumCancel_=false;
+    albumIndex_=std::async(std::launch::async,[this] {
+      std::vector<AlbumItem> items;
+      for(const auto &dir:{join(dataDir_,"DCIM"),std::string("/userdisk/Pictures")}) {
+        std::unique_ptr<DIR,decltype(&closedir)> source(opendir(dir.c_str()),closedir);
+        if(!source)continue;
+        while(auto entry=readdir(source.get())) {
+          if(albumCancel_)return items;
+          const std::string name=entry->d_name;
+          auto extension=name.find_last_of('.');
+          if(extension==std::string::npos)continue;
+          auto suffix=name.substr(extension);
+          for(auto &c:suffix)c=char(std::tolower(static_cast<unsigned char>(c)));
+          if(suffix!=".jpg"&&suffix!=".jpeg"&&suffix!=".png"&&suffix!=".bmp"&&suffix!=".webp")continue;
+          auto path=join(dir,name);
+          struct stat st{};
+          if(!lstat(path.c_str(),&st)&&S_ISREG(st.st_mode))items.push_back({int64_t(st.st_mtime),std::move(path),{}});
+        }
+      }
+      if(albumCancel_)return items;
+      for(const auto &asset:db_.query("SELECT stored_path,display_src,created_at FROM message_assets WHERE source_type='scan'")) {
+        if(albumCancel_)return items;
+        auto path=asset.value("stored_path",std::string());
+        if(!path.empty()&&access(path.c_str(),R_OK)==0)
+          items.push_back({asset.value("created_at",int64_t(0))/1000,std::move(path),stringValue(asset,"display_src")});
+      }
+      std::sort(items.begin(),items.end(),[](const AlbumItem &left,const AlbumItem &right) {
+        return std::tie(left.created,left.path,left.preview)>std::tie(right.created,right.path,right.preview);
+      });
+      std::set<std::string> seen;
+      items.erase(std::remove_if(items.begin(),items.end(),[&](const AlbumItem &item){return !seen.insert(item.path).second;}),items.end());
+      return items;
     });
-  if (end < int(files.size()))
-    button(pageContent_, "下一页", uiMetrics_.dp(170), y, uiMetrics_.dp(140), uiMetrics_.dp(44), [this] {
-      ++albumPage_;
-      build();
-    });
-  if (files.empty())
-    emptyState("相册还是空的", "拍照时选择“加入系统相册”，照片就会显示在这里。");
+  }
+  paintAlbum();
+}
+void App::clearAlbumTiles() {
+  for(const auto &entry:albumTiles_) {
+    images_.discard(entry.second.request);
+    lv_obj_delete(entry.second.holder);
+  }
+  albumTiles_.clear();
+}
+void App::paintAlbum() {
+  if(!albumGrid_)return;
+  if(!visible_||!pageVisible_||screenPower_.blocked(ticks())) {clearAlbumTiles();return;}
+  lv_area_t grid{},viewport{};
+  lv_obj_get_coords(albumGrid_,&grid);lv_obj_get_coords(body_,&viewport);
+  const int firstRow=std::max(0,(viewport.y1-grid.y1)/albumRowPitch_);
+  const int lastRow=(viewport.y2-grid.y1)/albumRowPitch_;
+  const size_t first=std::min(albumItems_.size(),size_t(std::max(0,firstRow-1))*albumColumns_);
+  const size_t end=viewport.y2<grid.y1?first:std::min(albumItems_.size(),size_t(lastRow+2)*albumColumns_);
+  for(auto it=albumTiles_.begin();it!=albumTiles_.end();) {
+    if(it->first>=first&&it->first<end) {++it;continue;}
+    images_.discard(it->second.request);
+    lv_obj_delete(it->second.holder);
+    it=albumTiles_.erase(it);
+  }
+  const auto add=[&](size_t index) {
+    if(albumTiles_.count(index))return;
+    const auto &item=albumItems_[index];
+    const int width=std::max(1,albumColumnPitch_-albumGap_),height=albumRowPitch_-albumGap_;
+    auto holder=box(albumGrid_,int(index%albumColumns_)*albumColumnPitch_,int(index/albumColumns_)*albumRowPitch_,
+                    width,height,theme::palette().surface);
+    lv_obj_set_scrollable(holder,false);lv_obj_set_clickable(holder,false);
+    lv_obj_set_style_radius(holder,uiMetrics_.dp(8),0);
+    lv_obj_set_style_clip_corner(holder,true,0);
+    auto placeholder=label(holder,"",0,0,width,UiFont::FormNote,theme::palette().muted);
+    lv_obj_set_clickable(placeholder,false);lv_obj_center(placeholder);
+    auto picture=imageWidget(holder);
+    lv_obj_set_clickable(picture,false);lv_obj_center(picture);
+    auto key=images_.request(item.preview.empty()?item.path:item.preview,width,height,false,true);
+    placeholders_[picture]=placeholder;
+    imageRequests_.emplace_back(picture,key);
+    albumTiles_.emplace(index,AlbumTile{holder,picture,std::move(key)});
+  };
+  const size_t visibleStart=std::min(end,size_t(firstRow)*albumColumns_);
+  const size_t visibleEnd=std::min(end,size_t(std::max(0,lastRow+1))*albumColumns_);
+  for(size_t i=visibleStart;i<visibleEnd;++i)add(i);
+  for(size_t i=first;i<visibleStart;++i)add(i);
+  for(size_t i=visibleEnd;i<end;++i)add(i);
+}
+void App::selectAlbumTile() {
+  auto device=lv_indev_active();
+  if(!device||!albumGrid_||view_!="album")return;
+  lv_point_t point{};lv_area_t grid{};
+  lv_indev_get_point(device,&point);lv_obj_get_coords(albumGrid_,&grid);
+  const int x=point.x-grid.x1,y=point.y-grid.y1;
+  if(x<0||y<0||x/albumColumnPitch_>=albumColumns_||
+     x%albumColumnPitch_>=albumColumnPitch_-albumGap_||y%albumRowPitch_>=albumRowPitch_-albumGap_)return;
+  const auto index=size_t(y/albumRowPitch_)*albumColumns_+x/albumColumnPitch_;
+  if(!albumTiles_.count(index))return;
+  const auto &item=albumItems_[index];
+  Json selected={{"path",item.path},{"source","album"}};
+  if(!item.preview.empty())selected["previewPath"]=item.preview;
+  attach(selected);
+}
+Json App::albumDiagnostic() const {
+  if(view_!="album")return Json::object();
+  Json tiles=Json::array();
+  for(const auto &entry:albumTiles_) {
+    lv_area_t area{};lv_obj_get_coords(entry.second.holder,&area);
+    tiles.push_back({{"index",entry.first},{"loaded",textures_.count(entry.second.image)!=0},
+                     {"bounds",{area.x1,area.y1,area.x2,area.y2}}});
+  }
+  return {{"loaded",albumLoaded_},{"total",albumItems_.size()},{"columns",albumColumns_},{"tiles",tiles}};
 }
 void App::persistReply(const std::string &status, const Json &error) {
   if (assistant_.empty())
@@ -3533,10 +3612,12 @@ void App::shutdown() {
   // compaction/image job must not leave another request or capture running.
   cancel_ = true; modelCancel_ = true; titleCancel_ = true;
   imageModelCancel_ = true;
+  albumCancel_=true;
   contextCancel_ = true; replyCancel_ = true;
   resetBack();
   closeImageViewer(false);
   display_.visible(false);
+  if(albumIndex_.valid())albumIndex_.wait();
   images_.stop();
   scanner_.eligible(false, session_);
   scanner_.stop();
@@ -4066,6 +4147,7 @@ void App::tick() {
     callback();
   }
   cameraTick();
+  albumTick();
   syncScanner();
   if (feedbackDirty_ && view_ == "feedback" && !editor_.active && !touchDown_ && !readBusy() && !modal_ && visible_) {
     feedbackDirty_ = false; build();
@@ -4825,6 +4907,7 @@ Json App::diagnostics() const {
            : 0},
       {"scroll_y", body_ ? lv_obj_get_scroll_y(body_) : 0},
       {"settings", settingsDiagnostic()},
+      {"album",albumDiagnostic()},
       {"balances", balanceDiagnostic()},
       {"ui_scale", {{"saved",uiScaleSaved_},{"applied",uiMetrics_.scalePercent()},{"draft",uiScaleDraft_},
         {"pending",!uiScaleRequest_.empty()},{"ready",uiScaleReady_},{"error",!uiScaleError_.empty()},

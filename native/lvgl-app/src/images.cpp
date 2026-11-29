@@ -46,22 +46,43 @@ void Images::trimCache(size_t incoming) {
     }
   }
 }
+bool Images::current(const Request &request) const {
+  const auto found=pending_.find(request.key);
+  return found!=pending_.end()&&found->second==request.id;
+}
 std::string Images::request(const std::string &path, int w, int h,
-                            bool upscale) {
+                            bool upscale,bool transient) {
   auto key = path + ":" + std::to_string(w) + "x" + std::to_string(h) +
              (upscale ? ":up" : "");
   std::lock_guard<std::mutex> lock(mutex_);
+  const auto transientId=transient?++nextRequest_:0;
+  if(transient)key+=":transient:"+std::to_string(transientId);
   if (stopped_) return key;
-  if (!cache_.count(key) && pending_.insert(key).second) {
+  if (!cache_.count(key)&&!pending_.count(key)) {
     if (queue_.size() >= 64) {
-      pending_.erase(key); trimCache(0); cache_[key] = nullptr; order_.push_back(key);
+      trimCache(0); cache_[key] = nullptr; order_.push_back(key);
       events_.pushLatest("image_error", {{"key", key}, {"error", "图片队列已满，请稍后重新打开"}});
       return key;
     }
-    queue_.push_back({path, key, w, h, upscale});
+    const auto id=transient?transientId:++nextRequest_;
+    pending_.emplace(key,id);
+    queue_.push_back({path,key,w,h,upscale,id});
     condition_.notify_one();
   }
   return key;
+}
+void Images::discard(const std::string &key) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  pending_.erase(key);
+  queue_.erase(std::remove_if(queue_.begin(),queue_.end(),[&](const Request &request) {
+    return request.key==key;
+  }),queue_.end());
+  const auto cached=cache_.find(key);
+  if(cached!=cache_.end()) {
+    if(cached->second)bytes_-=cached->second->pixels.size();
+    cache_.erase(cached);
+    order_.erase(std::remove(order_.begin(),order_.end(),key),order_.end());
+  }
 }
 std::shared_ptr<ImageFrame> Images::get(const std::string &key) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -137,6 +158,11 @@ void Images::work() {
           path = path.substr(7);
         bytes = fileText(path, 16 * 1024 * 1024);
       }
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(stopped_)return;
+        if(!current(r))continue;
+      }
       int w = 0, h = 0, n = 0;
       const auto *source = reinterpret_cast<const uint8_t *>(bytes.data());
       bool webp = bytes.size() >= 12 && bytes.compare(0, 4, "RIFF") == 0 &&
@@ -186,6 +212,7 @@ void Images::work() {
       {
         std::lock_guard<std::mutex> lock(mutex_);
         if (stopped_) return;
+        if(!current(r))continue;
         auto size = image->pixels.size();
         trimCache(size);
         cache_[r.key] = image;
@@ -197,6 +224,7 @@ void Images::work() {
     } catch (const std::exception &e) {
       std::lock_guard<std::mutex> lock(mutex_);
       if (stopped_) return;
+      if(!current(r))continue;
       trimCache(0);
       cache_[r.key] = nullptr; order_.push_back(r.key);
       pending_.erase(r.key);
