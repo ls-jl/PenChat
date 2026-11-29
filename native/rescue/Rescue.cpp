@@ -87,12 +87,12 @@ bool rockchipFieldCandidate(const Json &env) {
 Json startupDetails(const Json &failure) {
   static const std::set<std::string> stages{
     "runtime_loaded", "child_started", "screen_configured", "firmware_verified", "display_initialized",
-    "data_initialized", "interface_initialized", "first_frame_presented"};
+    "data_initialized", "interface_initialized", "first_frame_presented", "surface_attached"};
   static const std::set<std::string> categories{
     "runtime_load", "hardware_identity", "screen_configuration", "display_firmware",
     "compositor_init", "native_elf", "child_start", "display_init", "data_init",
     "interface_init", "first_frame", "first_frame_timeout", "startup_timeout",
-    "early_exit", "touch_open", "runtime", "display_source_layout"};
+    "early_exit", "touch_open", "runtime", "display_source_layout", "surface_attach"};
   Json details = Json::object();
   for (const auto &field : {std::make_pair("startup_stage", &stages),
                             std::make_pair("startup_failure", &categories)}) {
@@ -100,7 +100,7 @@ Json startupDetails(const Json &failure) {
     if (value.is_string() && field.second->count(value.get<std::string>()))
       details[field.first] = value;
   }
-  static const std::set<std::string> observations{"element_missing","getter_missing","handle_unavailable","handle_available","getter_failed","detached"};
+  static const std::set<std::string> observations{"element_missing","getter_missing","handle_unavailable","handle_available","getter_failed","detached","surface_not_attached","pattern_submitted","pattern_failed","surface_abi","pending","stale"};
   const auto pid=failure.value("exit_pid",Json());
   if(pid.is_number_integer()&&pid>0&&pid<=4194304)details["exit_pid"]=pid;
   const auto observed=failure.value("surface_observation",Json());
@@ -759,7 +759,8 @@ struct Service::Impl {
         details.erase("exit_pid");
         const auto stage=details.value("startup_stage",std::string());
         const bool feature=failure.contains("feature");
-        const bool beforeChild = code=="unsupported_hardware" || category=="display_source_layout" || feature || category == "runtime_load" || category == "hardware_identity" ||
+        const bool beforeChild = code=="unsupported_hardware" || category=="surface_attach" ||
+          category=="display_source_layout" || feature || category=="runtime_load" || category=="hardware_identity" ||
           category == "display_firmware" || category == "native_elf" || stage == "runtime_loaded" ||
           stage == "firmware_verified";
         const auto exit = beforeChild || code=="candidate_ready" ? Json() : readJson(join(data,"last-exit.json"));

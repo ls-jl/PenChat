@@ -26,12 +26,16 @@ public:
   // Renewable display lease, independent of the native input/window focus.
   // Attached system windows are always the upper layer in Surface::blendOver.
   void focus(bool active);
+  using DirectPresent = std::function<bool(const std::uint8_t *, int, int)>;
+  void startDirect(int width, int height, const std::function<pid_t(int,int)>& spawn, DirectPresent present);
   void disconnect();
   void stop();
   CompositeStats stats();
   static void relay(void*, const Rect&, int, int);
 private:
   enum class Mode { Detached, Waiting, Active, Draining };
+  void startSession(const Slot&, int, int, const std::function<pid_t(int,int)>&, unsigned, bool, DirectPresent);
+  DirectPresent direct_;
   void submit(void*, const Rect&, int, int);
   void loop();
   void restore();
