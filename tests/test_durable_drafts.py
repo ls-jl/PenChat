@@ -120,15 +120,24 @@ def run():
             with sqlite3.connect(p/'penchat.db') as db:
                 db.execute("update model_configs set capabilities_json=?",(json.dumps({'tool_support':'unsupported','reasoning':{'levels':{'low':'low'}}}),))
                 db.execute("insert into app_settings values('reading_font_percent','150',1)")
+                db.execute("insert into app_settings values('new_chat_web','\"on\"',1)")
+                db.execute("insert into app_settings values('auto_title_enabled','false',1)")
             app=t.Native(t.ROOT/'build/host/penchat-lvgl',p,ui_scale_percent=150)
             try:
                 edit(app,'long draft '*50)
-                app.tap(908,232)
+                before=len(Server.requests)
+                state=app.diag()
+                app.tap(state['send_center_x2']//2,state['send_center_y2']//2)
                 t.wait_for(lambda:app.diag()['modal'])
                 capture(app,OUT/'search-modal-large-font.png')
+                assert len(Server.requests)==before
                 app.tap(850,200)
                 t.wait_for(lambda:not app.diag()['modal'])
                 assert app.diag()['draft_length']==len('long draft '*50)
+                app.attachment_action('web')
+                state=app.diag()
+                app.tap(state['send_center_x2']//2,state['send_center_y2']//2)
+                t.wait_for(lambda:len(Server.requests)==before+1 and not app.diag()['generating'])
             finally:app.close()
         # Portrait uses the same compact popup and preserves its retained editor.
         with tempfile.TemporaryDirectory(prefix='penchat-preset-ui-') as d:
