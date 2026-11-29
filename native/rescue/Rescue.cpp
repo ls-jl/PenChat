@@ -567,6 +567,18 @@ struct Service::Impl {
     catch(...){published["storage_error"]="版本回退存储不可写，请检查可用空间和权限";}
     env["rockchip_candidate"]=rockchipFieldCandidate(env);
     const auto payload=env.value("payload",Json());
+    // The Y08 display adapter depends on the loaded Falcon ABI. It must also
+    // work in a regular CVI package without the private field uploader.
+    if(env.value("compatible",Json())==true && env.value("platform",Json())=="cv1826-s" &&
+       env.value("host_abi",Json())=="armhf") {
+      std::string actual;
+#ifndef PENCHAT_NATIVE_DEVICE
+      actual=env.value("fixture_falcon_sha256",std::string());
+#endif
+      if(actual.empty())actual=loadedFalconHash(closing);
+      if(hash(actual))env["falcon_sha256"]=actual;
+      env["y08_candidate"]=platform::y08DisplayCandidate(actual,"armhf");
+    }
     if(payload.is_object() && payload.value("independent_reporter",false) &&
        payload.value("extended_startup_diagnostics",false) && env.value("platform",std::string())=="cv1826-s" &&
        payload.value("test_run",std::string()).size()==36) {
@@ -578,9 +590,6 @@ struct Service::Impl {
 #endif
         const auto folder=join(root,"field-reports");privateDir(folder);
         fieldFolder=folder;fieldExe=exe;
-        const auto actual=loadedFalconHash(closing);
-        if(!actual.empty())env["falcon_sha256"]=actual;
-        env["y08_candidate"]=platform::y08DisplayCandidate(actual,env.value("host_abi",std::string()));
         if(!fieldFiles(folder).empty())startFieldSender(exe,folder);
       }catch(...){published["reporter_error"]="独立诊断发送器不可用";}
     }

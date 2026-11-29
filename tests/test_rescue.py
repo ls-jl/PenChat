@@ -27,7 +27,8 @@ class Probe:
   for d in [self.data,self.public,self.workspace]:d.mkdir(exist_ok=True)
   self.p=subprocess.Popen([str(BINARY)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=dict(os.environ,**(extra_env or {})))
   self.p.stdin.write(json.dumps(dict(root=url,abi_bits=abi_bits,retry_unit_ms=retry_unit_ms,endpoint=url+'logs',data=str(self.data),public=str(self.public),workspace=str(self.workspace),startup_fixture=startup_fixture))+'\n');self.p.stdin.flush()
-  assert json.loads(self.p.stdout.readline())['platform']=='rk3562'
+  self.environment=json.loads(self.p.stdout.readline())
+  assert self.environment['platform']==(startup_fixture or {}).get('platform','rk3562')
  def cmd(self,op,**data):
   self.p.stdin.write(json.dumps(dict(op=op,**data))+'\n');self.p.stdin.flush();return json.loads(self.p.stdout.readline())
  def wait(self,predicate,seconds=12):
@@ -65,6 +66,17 @@ class Tests(unittest.TestCase):
   self.assertEqual(payload['rescue']['surface_observation'],'handle_available')
   self.assertEqual(payload['startup_diagnostics']['display_observation']['source_layout'],'unverified')
   self.assertNotIn('PRIVATE_HANDLE',json.dumps(payload))
+ def test_standard_cvi_payload_enables_only_matching_y08_surface(self):
+  self.probe.close()
+  fingerprint='5d10e59f6bc8dddb8111cf4f63542ca88b98bce3de0cb8d61d6733e2bf798598'
+  cases=((fingerprint,'armhf',True),('1'*64,'armhf',False),(fingerprint,'aarch64',False))
+  for index,(actual,abi,expected) in enumerate(cases):
+   if index:self.probe.close()
+   fixture=dict(platform='cv1826-s',host_abi=abi,compatible=True,fixture_falcon_sha256=actual,
+                payload=dict(platform='cv1826-s',abi_bits=32))
+   self.probe=Probe(self.root,self.url,abi_bits=32,startup_fixture=fixture)
+   self.assertEqual(self.probe.environment.get('y08_candidate',False),expected)
+   self.assertNotIn('independent_reporter',self.probe.environment['payload'])
  def test_fast_exit_uses_matching_native_pid_only(self):
   for pid,expected in ((701,'early_exit'),(700,'data_init')):
    (self.probe.data/'native-exit.json').write_text(json.dumps(dict(pid=700,startup_failure='data_init',startup_stage='display_initialized')))

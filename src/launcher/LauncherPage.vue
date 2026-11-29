@@ -356,8 +356,10 @@ export default {
       finally { this._starting = false }
     },
     reportReadyCandidate() {
+      const y08Report=this.rescueEnv.y08_candidate && this.rescueEnv.payload &&
+        this.rescueEnv.payload.extended_startup_diagnostics===true
       if(this._candidateReported || !this.nativeReady || !this._candidateTouchOpened ||
-         !(this.rescueEnv.rockchip_candidate || this.rescueEnv.y08_candidate))return
+         !(this.rescueEnv.rockchip_candidate || y08Report))return
       try {
         const report={code:'candidate_ready',startup_stage:'first_frame_presented'}
         if(this.rescueEnv.y08_candidate)report.surface_observation=this._surfaceObservation
