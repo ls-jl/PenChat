@@ -260,6 +260,8 @@ void App::editorBuild() {
   ++editorBuildCount_;
   if (!editorCanExpand()) editorExpanded_ = false;
   const auto layout=editorLayout();
+  const int emojiScroll=editorEmojiGrid_?lv_obj_get_scroll_y(editorEmojiGrid_):0;
+  editorEmojiGrid_=nullptr;
   const bool followCompactCaret=layout.compactFull&&editorFollowCursor_;
   editorRebuild_=editorRefreshPending_=false;
   editorPreeditLabel_=editorChoices_=editorExpand_=editorExactList_=editorQueryLabel_=editorPreeditViewport_=nullptr;
@@ -517,10 +519,6 @@ void App::editorBuild() {
     const int row=std::max(1,std::min({metrics.touchTarget(),usableHeight/3,
                                     std::max(usableHeight/4,minHeight+gap)}));
     const int columns=std::max(1,width/std::max(minWidth+gap,metrics.dp(44)));
-    const int rows=std::max(1,(usableHeight-2*row)/row);
-    editorEmojiPageSize_=size_t(columns*rows);
-    const auto pages=(group.items.size()+editorEmojiPageSize_-1)/editorEmojiPageSize_;
-    editorEmojiPage_=std::min(editorEmojiPage_,pages-1);
     auto panel=box(editorRoot_,bounds.x,bounds.y,width,height,editorDesign().background);
     lv_obj_set_scrollable(panel,false);
     lv_obj_set_clickable(panel,true);
@@ -534,15 +532,6 @@ void App::editorBuild() {
     const auto foreground=editorDesign().style(KeyboardRole::Auxiliary).foreground;
     auto close=item(panel,0,0,buttonWidth,"emoji-close");
     attachIcon(close,"back",foreground,1.f,metrics);
-    if(pages>1) {
-      const auto title=std::to_string(editorEmojiPage_+1)+"/"+std::to_string(pages);
-      const auto size=editorFontSize(KeyboardFont::Hint);
-      auto count=label(panel,title,buttonWidth,(row-int(font(size)->line_height))/2,
-        width-3*buttonWidth,size,foreground);
-      lv_obj_set_style_text_align(count,LV_TEXT_ALIGN_CENTER,0);
-      if(editorEmojiPage_>0)attachIcon(item(panel,width-2*buttonWidth,0,buttonWidth,"emoji-prev"),"left",foreground,1.f,metrics);
-      if(editorEmojiPage_+1<pages)attachIcon(item(panel,width-buttonWidth,0,buttonWidth,"emoji-next"),"right",foreground,1.f,metrics);
-    }
     const int footerY=usableHeight-row;
     const int inset=std::max(0,layout.safety().sideInset(bounds.y+footerY,row)-bounds.x);
     const int tabWidth=std::max(1,width-2*inset-buttonWidth);
@@ -578,16 +567,28 @@ void App::editorBuild() {
     }
     auto erase=item(panel,width-inset-buttonWidth,footerY,buttonWidth,"delete");
     attachIcon(erase,"delete",foreground,1.f,metrics);
-    const auto begin=editorEmojiPage_*editorEmojiPageSize_;
-    const auto end=std::min(group.items.size(),begin+editorEmojiPageSize_);
+    auto grid=box(panel,0,row,width,std::max(1,footerY-row),editorDesign().background);
+    editorEmojiGrid_=grid;
+    lv_obj_add_event_cb(grid,[](lv_event_t *event) {
+      auto app=static_cast<App *>(lv_event_get_user_data(event));
+      if(app->editorEmojiGrid_==lv_event_get_target_obj(event))app->editorEmojiGrid_=nullptr;
+    },LV_EVENT_DELETE,this);
+    lv_obj_set_scroll_dir(grid,LV_DIR_VER);
+    lv_obj_set_scroll_chain_ver(grid,false);
+    lv_obj_set_scroll_elastic(grid,false);
+    lv_obj_set_scrollbar_mode(grid,LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_set_style_width(grid,metrics.dp(2),LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_color(grid,lv_color_hex(theme::palette().muted),LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_opa(grid,LV_OPA_70,LV_PART_SCROLLBAR);
     const int glyphSize=std::max(1,std::min({metrics.dp(28),row-2*gap,width/columns-2*gap,128}));
-    for(size_t i=begin;i<end;++i) {
-      const int column=int(i-begin)%columns,line=int(i-begin)/columns;
+    for(size_t i=0;i<group.items.size();++i) {
+      const int column=int(i)%columns,line=int(i)/columns;
       const int x=column*width/columns;
       const auto &value=group.items[i];
-      auto button=item(panel,x,(line+1)*row,(column+1)*width/columns-x,"emoji-insert:"+value);
+      auto button=item(grid,x,line*row,(column+1)*width/columns-x,"emoji-insert:"+value);
       emojiKeyGlyph(button,value,glyphSize);
     }
+    if(emojiScroll>0)lv_obj_scroll_to_y(grid,emojiScroll,LV_ANIM_OFF);
   }
   if(editorLayoutMenu_||editorPunctuation_) {
     auto backdrop=box(editorRoot_,0,0,editorLayout().width,editorLayout().height,theme::palette().keyboardCanvas);
@@ -1336,7 +1337,7 @@ void App::editorAction(const std::string &a) {
   if(a=="emoji-open") {
     if(editor_.secret||editorEnglishOnly_||emojiKeyboard().empty())return;
     editorLayoutMenu_=editorPunctuation_=editorMenu_=editorExpanded_=false;
-    editorEmojiOpen_=true;editorEmojiGroup_=editorEmojiPage_=0;
+    editorEmojiOpen_=true;editorEmojiGroup_=0;
     editorBuild();return;
   }
   if(editorEmojiOpen_&&a.compare(0,5,"emoji")==0) {
@@ -1344,10 +1345,9 @@ void App::editorAction(const std::string &a) {
     else if(a.compare(0,sizeof(emojiTabPrefix)-1,emojiTabPrefix)==0) {
       const int group=a.back()-'0';
       if(a.size()!=sizeof(emojiTabPrefix)||group<0||size_t(group)>=emojiKeyboard().size()||size_t(group)==editorEmojiGroup_)return;
-      editorEmojiGroup_=size_t(group);editorEmojiPage_=0;
+      editorEmojiGroup_=size_t(group);
+      if(editorEmojiGrid_)lv_obj_scroll_to_y(editorEmojiGrid_,0,LV_ANIM_OFF);
     }
-    else if(a=="emoji-prev"&&editorEmojiPage_>0)--editorEmojiPage_;
-    else if(a=="emoji-next")++editorEmojiPage_;
     else if(a.compare(0,13,"emoji-insert:")==0) {
       const auto value=a.substr(13);
       const auto &items=emojiKeyboard().at(editorEmojiGroup_).items;
@@ -1956,6 +1956,8 @@ void App::editorTouch(int x,int y,bool pressed,bool cancelled) {
     // grip must remain draggable when it extends over that toolbar.
     bool controlHit=false;
     for(const auto &entry:editorLocalActions_)if(!lv_obj_is_hidden(entry.second)) {
+      // The panel already covers visible emoji cells. Offscreen cells must not block the editor.
+      if(editorEmojiGrid_&&lv_obj_get_parent(entry.second)==editorEmojiGrid_)continue;
       lv_area_t bounds;lv_obj_get_coords(entry.second,&bounds);
       if(x>=bounds.x1&&x<=bounds.x2&&y>=bounds.y1&&y<=bounds.y2){controlHit=true;break;}
     }
@@ -2030,7 +2032,13 @@ void App::editorTouch(int x,int y,bool pressed,bool cancelled) {
     return;
   }
   if(std::abs(x-editorStartX_)>editorMetrics().gestures().key||std::abs(y-editorStartY_)>editorMetrics().gestures().key)editorSlid_=true;
-  if(!pressed){editorPointer_=false;if(editorSlid_){input_.cancel();return;}}
+  if(!pressed) {
+    editorPointer_=false;
+    // Finish a grid drag through LVGL so it can coast without inserting an emoji.
+    if(editorSlid_&&!(editorEmojiGrid_&&input_.scrolling(editorEmojiGrid_))) {
+      input_.cancel();return;
+    }
+  }
   input_.touch(nativeX,nativeY,pressed);
 }
 void App::editorWordPreview() {
@@ -2167,7 +2175,16 @@ Json App::editorDiagnostic() const {
     keys.push_back(std::move(item));
   }
   Json actions=Json::object();
-  for(const auto &entry:editorLocalActions_)if(!lv_obj_is_hidden(entry.second)){lv_area_t a;lv_obj_get_coords(entry.second,&a);actions[entry.first]={a.x1,a.y1,a.x2,a.y2};}
+  lv_area_t emojiGridBounds{};
+  if(editorEmojiGrid_)lv_obj_get_coords(editorEmojiGrid_,&emojiGridBounds);
+  for(const auto &entry:editorLocalActions_)if(!lv_obj_is_hidden(entry.second)) {
+    lv_area_t a;lv_obj_get_coords(entry.second,&a);
+    if(editorEmojiGrid_&&lv_obj_get_parent(entry.second)==editorEmojiGrid_) {
+      a.y1=std::max(a.y1,emojiGridBounds.y1);a.y2=std::min(a.y2,emojiGridBounds.y2);
+      if(a.y1>a.y2)continue;
+    }
+    actions[entry.first]={a.x1,a.y1,a.x2,a.y2};
+  }
   if(editorSelectionMenu_&&!lv_obj_is_hidden(editorSelectionMenu_))
     for(const auto &entry:editorSelectionActions_){lv_area_t a;lv_obj_get_coords(entry.second,&a);actions[entry.first]={a.x1,a.y1,a.x2,a.y2};}
   if(editor_.active&&!editorSelectionOnly_)for(const auto &a:layout.actions(editorInlineChat_,!editorMultiLineSupported_)) {

@@ -879,7 +879,8 @@ class App {
   int officialHeight_=0;
   Json editorLearning_ = Json::array(), editorExact_ = Json::array(), editorPinyinPending_;
   bool editorEmojiOpen_ = false;
-  size_t editorEmojiGroup_ = 0, editorEmojiPage_ = 0, editorEmojiPageSize_ = 1;
+  size_t editorEmojiGroup_ = 0;
+  lv_obj_t *editorEmojiGrid_ = nullptr;
   bool editorLayoutMenu_ = false, editorLayoutHold_ = false, editorPunctuation_ = false;
   bool editorLeasePaused_ = false;
   std::map<std::string, lv_obj_t *> editorLocalActions_;

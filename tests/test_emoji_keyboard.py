@@ -27,6 +27,17 @@ def middle(bounds):
     return (x1+x2)//2,(y1+y2)//2
 
 
+def swipe_picker(app, x, start, end, space):
+    for i in range(9):
+        y=start+(end-start)*i//8
+        app.send('touch',x=round(x*space['native_width']/space['width']),
+                 y=round(y*space['native_height']/space['height']),pressed=True)
+        time.sleep(.025)
+    app.send('touch',x=round(x*space['native_width']/space['width']),
+             y=round(end*space['native_height']/space['height']),pressed=False)
+    time.sleep(.3)
+
+
 def emoji_colors(path, bounds):
     data = path.read_bytes()
     width,height,depth,kind = struct.unpack('>IIBB',data[16:26])
@@ -89,7 +100,7 @@ for width,height,scale in [(960,266,100),(640,260,150),(568,1210,150)]:
             actions=editor(app)['actions']
             tabs=[actions[f'emoji-tab:{i}'] for i in range(6)]
             delete=actions['delete']
-            assert 'emoji-group' not in actions
+            assert not {'emoji-group','emoji-prev','emoji-next'}.intersection(actions)
             assert all(b[1]==delete[1] and b[3]==delete[3] for b in tabs)
             assert all(a[2]<b[0] for a,b in zip(tabs,tabs[1:]+[delete]))
             assert delete[3]<height and delete[1]>actions['emoji-insert:😀'][3]
@@ -99,6 +110,29 @@ for width,height,scale in [(960,266,100),(640,260,150),(568,1210,150)]:
             assert emoji_colors(picker,tabs[-1])[1]>10
             app.editor_action('emoji-insert:😀')
             wait_for(lambda:editor(app)['length']==1)
+            if width==640:
+                last='emoji-insert:😬'
+                assert last not in actions
+                x=middle(actions['emoji-insert:😀'])[0]
+                top=actions['emoji-close'][3]
+                swipe_picker(app,x,delete[1]-8,top-25,space)
+                scrolled=editor(app)
+                assert scrolled['emoji_panel'] and scrolled['length']==1
+                assert last in scrolled['actions'], scrolled['actions'].keys()
+                assert 'emoji-insert:😀' not in scrolled['actions']
+                assert scrolled['actions']['delete']==delete
+                assert [scrolled['actions'][f'emoji-tab:{i}'] for i in range(6)]==tabs
+                capture(app,OUT/f'{width}x{height}-emoji-scrolled.png')
+                app.editor_action(last)
+                wait_for(lambda:editor(app)['length']==2)
+                app.editor_action('delete')
+                wait_for(lambda:editor(app)['length']==1)
+                assert last in editor(app)['actions']
+                swipe_picker(app,x,top+8,delete[3]-4,space)
+                restored=editor(app)
+                assert restored['actions']['emoji-insert:😀']==actions['emoji-insert:😀']
+                assert last not in restored['actions'] and restored['length']==1
+                swipe_picker(app,x,delete[1]-8,top-25,space)
             for group,example in [(5,'❤️'),(1,'👋'),(0,'😀')]:
                 app.editor_action(f'emoji-tab:{group}')
                 wait_for(lambda:f'emoji-insert:{example}' in editor(app)['actions'])
@@ -132,7 +166,7 @@ for width,height,scale in [(960,266,100),(640,260,150),(568,1210,150)]:
             assert editor(app)['layout']==initial
         finally:
             app.close()
-        print(width,height,scale,'emoji bottom categories and delete, direct switching, insertion and caret drag passed')
+        print(width,height,scale,'emoji bottom categories, insertion, delete and caret drag passed; compact scrolling verified')
 
 with http.server.ThreadingHTTPServer(('127.0.0.1',0),transport.Server) as server, tempfile.TemporaryDirectory(dir=OUT) as directory:
     transport.port = server.server_port

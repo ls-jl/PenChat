@@ -53,6 +53,7 @@ public:
   Input();
   ~Input();
   void touch(int x, int y, bool down);
+  bool scrolling(const lv_obj_t *object) const { return lv_indev_get_scroll_obj(input_) == object; }
   void release();
   void cancel();
   // Outside LVGL callbacks: revoke a gesture and settle only elastic overflow.
