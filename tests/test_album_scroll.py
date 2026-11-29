@@ -60,10 +60,17 @@ for width,height,scale in [(936,280,100),(640,260,150),(568,1210,75)]:
                 assert peak<=64,peak
                 if tiles[-1]['index']>=target and tiles[0]['index']>10:break
             else:raise AssertionError('Could not reach deep album rows')
-            page=app.diag()['page']['viewport']
-            visible=wait_for(lambda:[t for t in state()['tiles'] if t['loaded'] and page[1]+10<=center(t['bounds'])[1]<=page[3]-10])
+            def visible_tile():
+                display=app.diag()
+                assert display['view']=='album'
+                if display['page']['scrolling']:
+                    return None
+                viewport=display['page']['viewport']
+                return next((tile for tile in display['album']['tiles']
+                            if tile['loaded'] and viewport[1]+10<=center(tile['bounds'])[1]<=viewport[3]-10),None)
+            wait_for(visible_tile)
             capture(app,OUT/f'{width}x{height}-{scale}-scrolled.png')
-            app.tap(*center(visible[-1]['bounds']))
+            app.tap(*center(wait_for(visible_tile)['bounds']))
             wait_for(lambda:app.diag()['view']=='chat')
             with sqlite3.connect(path/'penchat.db') as db:
                 assert db.execute('select count(*) from draft_attachments').fetchone()==(1,)
