@@ -42,31 +42,30 @@ public:
   void retry(const std::string &path);
 };
 class Camera {
-  std::atomic<bool> stop_{false};
-  std::atomic<uint64_t> generation_{0};
+  struct Worker;
+  std::shared_ptr<Worker> worker_;
   std::thread thread_;
-  std::mutex mutex_;
-  std::shared_ptr<ImageFrame> frame_;
   Events &events_;
-  std::atomic<bool> save_{false};
   std::string directory_, workspace_;
   const bool fixedWorkspace_;
-  std::atomic<int> previewWidth_{0}, previewHeight_{0};
-  std::atomic<int> orientation_{0}, manualOrientation_{-1}, captureOrientation_{0};
-  void work();
+  uint64_t generation_=0;
+  int previewWidth_=0,previewHeight_=0,orientation_=0,manualOrientation_=-1;
 
 public:
   Camera(Events &events, std::string directory, std::string workspace, bool fixedWorkspace)
       : events_(events), directory_(std::move(directory)), workspace_(std::move(workspace)),
         fixedWorkspace_(fixedWorkspace) {}
-  ~Camera() { stop(); }
+  ~Camera();
   void start();
   void stop();
-  uint64_t generation() const { return generation_.load(); }
+  void poll();
+  bool busy() const;
+  bool active() const;
+  uint64_t generation() const { return generation_; }
   PhotoTransforms transforms(int pose) const;
-  void previewSize(int width,int height) {previewWidth_=width;previewHeight_=height;}
-  void capture(int angle = 0) { captureOrientation_ = photoTransforms(angle, fixedWorkspace_).saved; save_ = true; }
-  void orientation(bool automatic, int angle) { orientation_ = angle; manualOrientation_ = automatic ? -1 : angle; }
+  void previewSize(int width,int height);
+  void capture(int angle=0);
+  void orientation(bool automatic,int angle);
   std::shared_ptr<ImageFrame> frame();
 };
 } // namespace penchat

@@ -45,3 +45,26 @@ for width,height in [(568,1210),(960,266),(936,280),(640,260)]:
    assert not a.read_messages()
    print(width,height,'auto/lock/turn controls and screenshots passed',flush=True)
   finally:a.close()
+
+# Inject a delayed capture open in the host executable. Leaving the page must
+# not join that worker on the LVGL thread or start another capture beside it.
+os.environ['PENCHAT_TEST_CAMERA_OPEN_DELAY_MS']='9000'
+with tempfile.TemporaryDirectory(prefix='penchat-camera-start-timeout-') as folder:
+ a=Native(binary,folder,screen={'width':936,'height':280},seed_model=False,official_adapter=False)
+ try:
+  def open_camera():
+   s=a.diag();a.tap(*((s['attachment_button'][i]+s['attachment_button'][i+2])//2 for i in (0,1)))
+   wait_for(lambda:a.diag()['attachments']);a.attachment_action('camera')
+   wait_for(lambda:a.diag()['view']=='camera')
+  open_camera();wait_for(lambda:a.diag()['camera_worker_busy'])
+  started=time.monotonic()
+  a.tap(40,32);wait_for(lambda:a.diag()['view']=='chat')
+  assert time.monotonic()-started<2 and a.diag()['camera_worker_busy']
+  open_camera();wait_for(lambda:a.diag()['camera_start_pending'])
+  wait_for(lambda:'启动超时' in a.diag()['camera_error'],timeout=7)
+  assert not a.diag()['camera_start_pending'] and not a.diag()['camera_ready']
+  a.tap(40,32);wait_for(lambda:a.diag()['view']=='chat')
+  print('Camera startup timeout, immediate return and single worker passed',flush=True)
+ finally:
+  a.close()
+os.environ.pop('PENCHAT_TEST_CAMERA_OPEN_DELAY_MS')

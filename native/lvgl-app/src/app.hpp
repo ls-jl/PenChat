@@ -712,7 +712,10 @@ class App {
   lv_point_t photoPoint(lv_point_t point) const;
   void cameraMode(bool automatic, int angle);
   void startCamera();
-  bool cameraCapturing_ = false;
+  void stopCamera();
+  void cameraTick();
+  bool cameraCapturing_ = false, cameraStartPending_ = false;
+  int64_t cameraStartDeadline_ = 0;
   std::string cameraError_;
   int cameraAngle_ = 0, pendingCameraAngle_ = -1;
   bool cameraAutomatic_ = true, cameraSensorAvailable_ = false;

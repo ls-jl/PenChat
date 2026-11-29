@@ -27,7 +27,7 @@ void App::clearCrop(bool keepAlbum) {
   cropActions_.clear(); imageGesture_ = {};
 }
 void App::beginCrop(const Json &photo) {
-  camera_.stop(); cameraCapturing_ = false; pendingCameraAngle_ = -1;
+  stopCamera(); cameraCapturing_ = false; pendingCameraAngle_ = -1;
   cameraAngle_ = photo.value("orientation", 0);
   cropPhoto_ = photo; cropResult_ = Json::object();
   cropSaveAlbum_ = db_.settings().value("penchat_settings", Json::object()).value("saveCameraToAlbum", false);

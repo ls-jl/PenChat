@@ -1018,7 +1018,7 @@ void App::show(const std::string &view) {
     modelCancel_ = true;
   }
   if (view_ == "camera" && view != "camera")
-    camera_.stop();
+    stopCamera();
   const bool leavingScan=view_=="scan" && view=="chat";
   view_ = view;
   notice_.clear();
@@ -1031,11 +1031,7 @@ void App::show(const std::string &view) {
     lv_obj_move_foreground(screenObj_);slideSurfaceIn(screenObj_,screen_.width,0);
   }
   if(settingsLeave)settingsLeave->show(screen_.width,0);
-  if (view_ == "camera" && visible_)
-    whenScannerReleased([this] {
-      if (view_ == "camera" && visible_ && !keyboard_)
-        startCamera();
-    });
+  if(view_=="camera"&&visible_)startCamera();
 }
 void App::error(const std::string &m) {
   diagnosticRecord("ui", "error");
@@ -2751,7 +2747,7 @@ void App::toggleNavigation() {
   closeAttachments();
   resetPull();
   if (view_ == "camera")
-    camera_.stop();
+    stopCamera();
   historyOffset_ = 0;
   navigationScroll_ = 0;
   navigationOpen_ = true;
@@ -2768,13 +2764,37 @@ lv_point_t App::photoPoint(lv_point_t point) const {
   return point;
 }
 void App::startCamera() {
-  if(!visible_||!inputFocused_||screenPower_.blocked(ticks())||keyboard_)return;
+  if(!visible_||!inputFocused_||screenPower_.blocked(ticks())||keyboard_||navigationOpen_||
+     camera_.active()||cameraStartPending_)return;
   cameraCapturing_=false;pendingCameraAngle_=-1;cameraError_.clear();
-  camera_.orientation(cameraAutomatic_,cameraAngle_);
-  camera_.start();
+  cameraStartPending_=true;cameraStartDeadline_=ticks()+5000;
+  syncScanner();
+  if(status_)lv_label_set_text(status_,"相机启动中…");
+}
+void App::stopCamera() {
+  cameraStartPending_=false;cameraStartDeadline_=0;
+  camera_.stop();
+}
+void App::cameraTick() {
+  camera_.poll();
+  if(view_!="camera"||!visible_||!inputFocused_||keyboard_||navigationOpen_||!cameraStartDeadline_)return;
+  if(camera_.frame()) {cameraStartDeadline_=0;return;}
+  if(ticks()>=cameraStartDeadline_) {
+    const bool waitingScanner=!scanner_.released();
+    stopCamera();
+    cameraCapturing_=false;
+    cameraError_=waitingScanner?"扫描资源尚未释放，请返回后重试":"相机启动超时，请返回后重试";
+    diagnosticRecord("camera",waitingScanner?"waiting_for_scanner":"first_frame_timeout");
+    if(status_)lv_label_set_text(status_,cameraError_.c_str());
+    return;
+  }
+  if(cameraStartPending_&&scanner_.released()&&!camera_.busy()) {
+    camera_.orientation(cameraAutomatic_,cameraAngle_);
+    camera_.start();cameraStartPending_=false;
+  }
 }
 void App::cameraMode(bool automatic,int angle) {
-  camera_.stop();
+  stopCamera();
   cameraAutomatic_=automatic;cameraAngle_=angle;pendingCameraAngle_=-1;
   db_.setting("camera_auto_orientation",automatic);
   db_.setting("camera_orientation",angle);
@@ -2837,7 +2857,7 @@ void App::cameraPage() {
   lv_obj_set_style_bg_opa(shutterMark,LV_OPA_TRANSP,0);lv_obj_set_scrollable(shutterMark,false);lv_obj_set_clickable(shutterMark,false);lv_obj_center(shutterMark);
   attachIcon(shutterMark,"camera",theme::palette().primaryText, 1.f, uiMetrics_);
   if(layout().portrait())cameraRotatingControls_.push_back(shutterMark);
-  onClick(shutter,[this]{if(inputFocused_&&!screenPower_.blocked(ticks())&&!cameraCapturing_){cameraCapturing_=true;camera_.capture(cameraAngle_);}});
+  onClick(shutter,[this]{if(inputFocused_&&!screenPower_.blocked(ticks())&&!cameraCapturing_&&camera_.frame()){cameraCapturing_=true;camera_.capture(cameraAngle_);}});
   auxiliary(workspace.turn,"rotate90","转向90°",
     [this]{events_.push("camera_mode",{{"auto",false},{"angle",(cameraAngle_+90)%360}});});
   lv_obj_update_layout(body_);cameraControlsOrientation();
@@ -3393,7 +3413,7 @@ void App::updateInputFocus() {
       // leave an invisible blocker waiting when native focus is granted again.
       motion::finishAll();
       editorDefaultOfficial_.clear();
-      camera_.stop();
+      stopCamera();
       // This can occur after input already expired, so it must not depend on
       // touchLeaseActive_ changing a second time to release the OCR session.
       if(editor_.active){
@@ -3479,7 +3499,7 @@ void App::suspend(bool value) {
   input_.cancel();
   updateInputFocus();
   if (value) {
-    camera_.stop();
+    stopCamera();
   } else if (visible_ && editor_.active && !keyboard_) {
     editorPolicy(!editorSelectionOnly_);
     auto notice=std::move(editor_.notice);editorChanged();
@@ -3520,7 +3540,7 @@ void App::shutdown() {
   images_.stop();
   scanner_.eligible(false, session_);
   scanner_.stop();
-  camera_.stop();
+  stopCamera();
   cancelContext();
   if (sessionInfoWorker_.joinable()) sessionInfoWorker_.join();
   replyCancel_=true;if(replyWorker_.joinable())replyWorker_.join();replyBusy_=false;
@@ -3542,7 +3562,7 @@ void App::shutdown() {
   cancel_ = true;
   modelCancel_ = true;
   titleCancel_ = true;
-  camera_.stop();
+  stopCamera();
   clearCrop();
   if (network_.joinable())
     network_.join();
@@ -4045,6 +4065,7 @@ void App::tick() {
     afterScanRelease_ = {};
     callback();
   }
+  cameraTick();
   syncScanner();
   if (feedbackDirty_ && view_ == "feedback" && !editor_.active && !touchDown_ && !readBusy() && !modal_ && visible_) {
     feedbackDirty_ = false; build();
@@ -4390,14 +4411,13 @@ void App::tick() {
       cropView(e.data.value("action",std::string()));
     else if (e.type == "camera_error" && view_ == "camera") {
       diagnosticRecord("camera", "error");
+      cameraStartDeadline_=0;
       cameraCapturing_=false;
       cameraError_=e.data.value("error", std::string("相机失败"));
       error(cameraError_);
     }
     else if (e.type == "camera_started" && view_ == "camera") {
       diagnosticRecord("camera", "started");
-      if (status_)
-        lv_label_set_text(status_, "");
     } else if (e.type == "photo") {
       diagnosticRecord("camera", "photo", e.data);
       if (view_ == "camera" && visible_ && !navigationOpen_)
@@ -4737,6 +4757,9 @@ Json App::diagnostics() const {
       {"camera_ready",
        cameraImage_ && textures_.count(cameraImage_) && cameraError_.empty()},
       {"camera_generation",camera_.generation()},
+      {"camera_worker_busy",camera_.busy()},
+      {"camera_start_pending",cameraStartPending_},
+      {"camera_error",cameraError_},
       {"camera_angle", cameraAngle_},
       {"camera_control_rotations", [this] {
         Json rotations=Json::array();
