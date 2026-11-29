@@ -205,3 +205,9 @@ AMR、SHA、版本、平台、schema、channel及来源字段保持不变。旧�
 本批定向验证：109项相关JS、27项worker、3项相关原生目标通过；worker的ASan/UBSan/LSan运行26项通过，磁盘满LD_PRELOAD注入与ASan冲突的1项跳过并已在普通构建通过。12组扫描页真实LVGL场景覆盖三种屏幕、深浅主题、100/150%界面及字号，另通过扫描确认/取消/原图/部分结果/延迟准备回归。未执行真实设备旧版换装或数据恢复；Falcon回退弹窗以交互与完整包编译校验为主，不宣称完成实机视觉验收。
 
 两套完整0.3.5开发包通过身份、架构、资源及无shell检查，保存在`.work/scan-rollback-options/packages/`。安装前检查时Y01/Y02/Y07离线；S6仍有扫描结果，保留现场并跳过覆盖安装。没有执行真实回退、数据恢复、设备触控或截图。综合收据为`.work/scan-rollback-options/acceptance.json`，旧安装包与本批证据保留，重复打包暂存已清理。
+
+### RK 定向硬件识别诊断
+
+启动时分别读取设备树的 `model` 和 `compatible`。当 `/proc/device-tree` 的证据不足时，补查 `/sys/firmware/devicetree/base`。识别出 RK3562 后继续检查宿主 ABI、安装包和原生显示。两个来源给出矛盾的硬件族时保留急救入口。
+
+启用扩展诊断的 RK 定向包在 `startup_diagnostics.device_tree` 中记录四个属性的读取状态、适用的系统错误码、读取来源和限长脱敏后的板名／兼容项。硬件识别失败时，这次报告只使用启动前取得的证据，排除上一轮的进程退出记录。

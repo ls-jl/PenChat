@@ -1,6 +1,6 @@
 #include "jquick_config.h"
 #include "RuntimeIdentity.hpp"
-#include "../../platform/identity.hpp"
+#include "../../platform/device_tree.hpp"
 #include "JQuickContext.h"
 #include "jqutil_v2/jqutil.h"
 #include "jsmodules/JSCModuleExtension.h"
@@ -245,11 +245,17 @@ public:
     rename((data+"/lvgl-runtime.log").c_str(),(data+"/lvgl-runtime.previous.log").c_str());
     auto binary = workspace + "/assets/bin/penchat-lvgl";
 #ifdef PENCHAT_NATIVE_DEVICE
+    const auto &hardware=penchat::platform::systemDeviceTree().identity;
 #ifdef PENCHAT_CVI_PLATFORM
+    const auto expectedFamily=penchat::platform::Family::Cvi;
     const bool executableMatches=penchat::runtimeExecutableMatches(binary.c_str(),32,40);
 #else
+    const auto expectedFamily=penchat::platform::Family::Rockchip;
     const bool executableMatches=penchat::runtimeExecutableMatches(binary.c_str(),64,183);
 #endif
+    if(ownId_!=PENCHAT_APP_ID||hardware.family!=expectedFamily) {
+      launcherFailure_="hardware_identity";info.postError("原生程序的硬件族或应用身份不匹配");return;
+    }
     if(!executableMatches){launcherFailure_="native_elf";info.postError("原生程序不存在或架构不匹配，请使用版本回退");return;}
 #endif
     chmod(binary.c_str(), 0755);
@@ -261,10 +267,6 @@ public:
     }
 #ifdef PENCHAT_CVI_PLATFORM
     try {
-      launcherFailure_ = "hardware_identity";
-      const auto hardware=penchat::platform::identify(penchat::fileText("/proc/device-tree/model",4096),penchat::fileText("/proc/device-tree/compatible",4096));
-      if(ownId_!=PENCHAT_APP_ID||hardware.family!=penchat::platform::Family::Cvi)
-        throw std::runtime_error("CVI compositor hardware/application identity mismatch");
       launcherFailure_ = "screen_configuration";
       const auto screen=penchat::Screen::fromConfig(penchat::Json::parse(penchat::fileText("/etc/miniapp/resources/cfg.json",65536)),true);
       launcherStage_ = "screen_configured";

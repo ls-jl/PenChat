@@ -2,7 +2,7 @@
 #include "emoji.hpp"
 #include "ui_scale_settings.hpp"
 #include "device_profile.h"
-#include "../../platform/identity.hpp"
+#include "../../platform/device_tree.hpp"
 #include <csignal>
 #include <fcntl.h>
 #include <iostream>
@@ -153,10 +153,16 @@ int main(int argc, char **argv) {
       throw std::runtime_error("Cannot read Falcon screen configuration: " + screenConfig);
     const auto parsedConfiguration = Json::parse(configuration);
     const auto capabilities=camera::deviceCapabilities();
+#ifdef PENCHAT_NATIVE_DEVICE
 #ifdef PENCHAT_CVI_PLATFORM
-    const auto hardware=platform::identify(fileText("/proc/device-tree/model",4096),fileText("/proc/device-tree/compatible",4096));
-    if(!headless&&hardware.family!=platform::Family::Cvi)
-      throw std::runtime_error("CVI native build requires a verified CVI hardware identity");
+    const auto expectedFamily=platform::Family::Cvi;
+#else
+    const auto expectedFamily=platform::Family::Rockchip;
+#endif
+    startupFailure="hardware_identity";
+    if(!headless&&platform::systemDeviceTree().identity.family!=expectedFamily)
+      throw std::runtime_error("Native build hardware family mismatch");
+    startupFailure="screen_configuration";
 #endif
     const bool physicalPanel=capabilities.physicalScreenConfig;
     const auto screen = Screen::fromConfig(parsedConfiguration,physicalPanel);

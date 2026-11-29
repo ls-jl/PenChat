@@ -42,6 +42,33 @@ test('CVI failure before child creation preserves launcher phase on automatic re
   assert.deepEqual(reports,[report,{...report,retry:true}])
   page.dispose()
 })
+test('RK field report waits for the current generation first frame and touch in either order', async()=>{
+  for(const [first,second] of [['ready','touch.opened'],['touch.opened','ready']]) {
+    const f=fixture();const reports=[]
+    f.emergency.bootstrap=()=>({compatible:true,platform:'rk3562',rockchip_candidate:true})
+    f.emergency.report=report=>reports.push({...report})
+    await f.page.boot()
+    const current=f.page._generation
+    f.native.poll=()=>[{type:first,generation:current},{type:second,generation:current-1}]
+    f.page.poll()
+    assert.deepEqual(reports,[])
+    f.native.poll=()=>[{type:second,generation:current},{type:first,generation:current}]
+    f.page.poll();f.page.poll()
+    assert.deepEqual(reports,[{code:'candidate_ready',startup_stage:'first_frame_presented'}])
+    f.page.dispose()
+  }
+})
+test('conflicting hardware identities stop before runtime loading', async()=>{
+  const f=fixture();const reports=[]
+  f.emergency.bootstrap=()=>({compatible:false,failure:'unsupported_hardware',device_tree:{family:'ambiguous'}})
+  f.emergency.loadRuntime=()=>{assert.fail('must not load runtime')}
+  f.emergency.report=report=>reports.push({...report})
+  await f.page.boot()
+  assert.match(f.page.errorText,/硬件身份存在冲突/)
+  assert.equal(reports[0].startup_failure,'hardware_identity')
+  assert(!f.calls.some(c=>c[0]==='start'))
+  f.page.dispose()
+})
 test('first-frame timeout and native touch open error retain distinct stages', async () => {
   for (const injected of ['timeout','touch_open']) {
     const { page, native, emergency } = fixture()
