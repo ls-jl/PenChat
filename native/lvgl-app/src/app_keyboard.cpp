@@ -560,17 +560,18 @@ void App::editorBuild() {
       auto globe=layout.globeKey();
       for(const auto &key:editorKeys_)if(key.value=="language")globe={key.x,key.y,key.w,key.h};
       const int width=layout.portrait?std::min(popupStyle.portraitMenuWidth,screen_.width-2*this->layout().safeSide()):popupStyle.menuWidth;
+      const AppLayout safe{layout.width,layout.height,false,editorMetrics()};
+      const int top=std::max(layout.popupMetrics.safeMargin,safe.safeTop());
+      const int minimumHeight=rowHeight+2*padding;
       int height=std::min(layout.height-editorMetrics().dp(8),int(layoutItems.size())*rowHeight+2*padding);
       int bottom=globe.y-popupStyle.menuGap;
       const auto official=editorLocalActions_.find("official");
       if(official!=editorLocalActions_.end()&&!layout.compactFull) {
-        const auto top=std::max(layout.popupMetrics.safeMargin,this->layout().safeTop());
         const int limit=lv_obj_get_y(official->second)-editorMetrics().dp(4);
-        if(limit-top>=rowHeight+2*padding && bottom-height<=limit && bottom>limit) {
+        if(limit-top>=minimumHeight && bottom-height<=limit && bottom>limit)
           bottom=limit;
-          height=std::min(height,bottom-top);
-        }
       }
+      if(bottom-top>=minimumHeight)height=std::min(height,bottom-top);
       popup=layout.floatingPopup(layout.portrait?this->layout().safeSide():globe.x-editorMetrics().dp(16),
                                   bottom-height,width,height);
     }
