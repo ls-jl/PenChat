@@ -3389,6 +3389,9 @@ void App::updateInputFocus() {
   if(inputFocused_!=media) {
     inputFocused_=media;
     if(!media) {
+      // A system cover owns the next contact. A departing surface must not
+      // leave an invisible blocker waiting when native focus is granted again.
+      motion::finishAll();
       editorDefaultOfficial_.clear();
       camera_.stop();
       // This can occur after input already expired, so it must not depend on
