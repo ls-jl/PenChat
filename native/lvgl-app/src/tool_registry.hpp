@@ -51,6 +51,8 @@ public:
           (type == "integer" &&
            (!it->is_number_integer() || it->get<double>() < property.value("minimum", 0.0) ||
             it->get<double>() > 1e12)) ||
+          (type == "array" && (!it->is_array() || it->size() > size_t(property.value("maxItems", 32)))) ||
+          (type == "number" && !it->is_number()) ||
           (type == "boolean" && !it->is_boolean()))
         throw std::runtime_error("工具参数类型或范围无效");
     }

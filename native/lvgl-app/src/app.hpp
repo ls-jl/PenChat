@@ -1,4 +1,5 @@
 #pragma once
+#include "plot_function.hpp"
 #include "input_focus.hpp"
 #include "composer_shortcut.hpp"
 #include "chat_bottom_state.hpp"
@@ -26,6 +27,7 @@
 #include "theme.hpp"
 #include "popup_style.hpp"
 #include <map>
+#include <future>
 #include <set>
 namespace penchat {
 class App {
@@ -274,7 +276,7 @@ class App {
   void scanEvent(const Event &);
   void whenScannerReleased(std::function<void()>);
   RichText rich_;
-  std::string workspace_, dataDir_, view_ = "chat", session_, draft_,
+  std::string workspace_, dataDir_, plotFontPath_, view_ = "chat", session_, draft_,
                                     assistant_, output_, reasoning_, notice_;
   Json providerForm_, rows_ = Json::array();
   Json providerDraftModels_ = Json::array(), providerOriginal_ = Json::object(), modelEditOriginal_ = Json::object();
@@ -320,6 +322,7 @@ class App {
   std::set<std::string> expandedReasoning_;
   std::map<std::string, bool> reasoningOverrides_;
   std::set<lv_obj_t *> chatPhotos_;
+  std::set<lv_obj_t *> generatedPreviews_;
   lv_obj_t *imageViewer_ = nullptr, *viewerCanvas_ = nullptr, *viewerImage_ = nullptr,
            *viewerStatus_ = nullptr, *viewerClose_ = nullptr;
   std::string viewerKey_;
@@ -330,8 +333,15 @@ class App {
       viewerLastTapX_ = 0, viewerLastTapY_ = 0;
   int64_t viewerLastTap_ = 0;
   bool viewerFailed_ = false, viewerScanResult_ = false;
-  void requestImageViewer(const std::string &path);
-  void openImageViewer(const std::string &path, bool scanResult = false);
+  void requestImageViewer(const std::string &path, const Json &plot = Json());
+  void openImageViewer(const std::string &path, bool scanResult = false, const Json &plot = Json());
+  std::unique_ptr<FunctionPlot> viewerPlot_;
+  std::array<bool,3> viewerPlotVisible_{{true,true,true}};
+  std::vector<lv_obj_t *> viewerPlotRows_;
+  lv_obj_t *viewerPlotReset_=nullptr;
+  void buildPlotViewer();
+  void paintPlotViewer(lv_event_t *event);
+  PlotRange plotViewerRange() const;
   void closeImageViewer(bool restore = true);
   void refreshImageViewer();
   void updateImageViewer();
@@ -481,7 +491,7 @@ class App {
   InputFocusTrace inputFocusTrace_;
   void recordInputFocus(InputFocusTrace::Reason reason, bool value, uint64_t sequence=0);
   Json inputFocusDiagnostics() const;
-  bool inputFocused_ = false, startupReadyPending_ = false;
+  bool inputFocused_ = false, startupReadyPending_ = false, touchReadyReported_ = false;
   bool touchLeaseActive_ = false;
   void cancelNativeInteraction(bool preserveSettledReadSelection=false);
   void updateInputFocus();
@@ -579,7 +589,15 @@ class App {
   void pullSensitivityPicker();
   int pullStartX_ = 0, pullStartY_ = 0, pullProgress_ = 0,
       pullVisualOrigin_ = 0;
-  int albumPage_ = 0;
+  struct AlbumItem { int64_t created; std::string path,preview; };
+  struct AlbumTile { lv_obj_t *holder,*image; std::string request; };
+  std::vector<AlbumItem> albumItems_;
+  std::map<size_t,AlbumTile> albumTiles_;
+  std::future<std::vector<AlbumItem>> albumIndex_;
+  std::atomic<bool> albumCancel_{false};
+  bool albumLoaded_=false,albumIndexFailed_=false;
+  lv_obj_t *albumGrid_=nullptr;
+  int albumColumns_=1,albumColumnPitch_=0,albumRowPitch_=0,albumGap_=0;
   std::vector<std::string> modelNames_;
   lv_obj_t *box(lv_obj_t *parent, int x, int y, int w, int h,
                 uint32_t color = theme::palette().background);
@@ -626,6 +644,38 @@ class App {
   std::string pageKey() const;
   Json pageDiagnostic() const;
   void settingsPage();
+  void chatMemoryPage();
+  void editMemory(const Json &entry);
+  void imageGenerationPage();
+  void imageModelPickerPage();
+  void fetchImageModels();
+  void startImageModelFetch();
+  void cancelImageModelFetch();
+  void chooseImageModel(const std::string &id);
+  Json imageConnection(Json settings);
+  std::thread imageModelWorker_;
+  std::atomic<bool> imageModelCancel_{false};
+  bool imageModelRunning_=false,imageModelPending_=false;
+  uint64_t imageModelRequest_=0;
+  Json imageModelChoices_=Json::array();
+  std::string imageModelFilter_,imageModelError_;
+  bool chatToolEvent(const Event &event);
+  std::shared_ptr<std::atomic<int>> imageApproval_;
+  lv_obj_t *imageApprovalModal_=nullptr,*chatToolConfirmation_=nullptr;
+  struct ImageProgress {
+    std::string message, phase, shape;
+    int64_t started = 0;
+    bool revealed = false;
+  } imageProgress_;
+  struct ImageProgressControls {
+    lv_obj_t *root = nullptr, *card = nullptr, *status = nullptr, *segment = nullptr, *preview = nullptr;
+    std::string caption;
+    int64_t lastMotion = 0;
+  } imageProgressControls_;
+  void imageProgressTick();
+  Json imageProgressDiagnostic() const;
+  std::string renderGeneratedImage(lv_obj_t *parent, int width, const std::string &id, const Json &asset);
+
   void settingsRow(const std::string &id, const std::string &title,
                    const std::string &detail, int x, int y, int width,
                    std::function<void()> action, int checked = -1,
@@ -643,7 +693,7 @@ class App {
   void compressionSettings();
   int providerScroll_ = 0;
   void editProvider(const std::string &id);
-  void historyDrawer();
+  void historyDrawer(bool entering=false);
   void toggleNavigation();
   void goBack();
   bool navigationRoot() const;
@@ -671,7 +721,10 @@ class App {
   lv_point_t photoPoint(lv_point_t point) const;
   void cameraMode(bool automatic, int angle);
   void startCamera();
-  bool cameraCapturing_ = false;
+  void stopCamera();
+  void cameraTick();
+  bool cameraCapturing_ = false, cameraStartPending_ = false;
+  int64_t cameraStartDeadline_ = 0;
   std::string cameraError_;
   int cameraAngle_ = 0, pendingCameraAngle_ = -1;
   bool cameraAutomatic_ = true, cameraSensorAvailable_ = false;
@@ -702,11 +755,17 @@ class App {
   lv_obj_t *cropShades_[4] = {};
 
   void albumPage();
+  void albumTick();
+  void paintAlbum();
+  void clearAlbumTiles();
+  void selectAlbumTile();
+  Json albumDiagnostic() const;
   void renderMessages(bool bottom, bool cached = false);
   void renderMessageRows(lv_obj_t *parent,const Json &messages,const std::string &source,
                          int width,bool readOnly,int lastAssistant,int64_t questionSeq, bool liveOnly=false);
   void richMessage(lv_obj_t *parent, const std::string &text, int width,
-                   bool subdued = false, const std::string &context = "");
+                   bool subdued = false, const std::string &context = "",
+                   const std::string &displayedImage = "");
   void replyContent(lv_obj_t *parent, const std::string &text, int width,
                     const std::string &id, bool live);
   void paintVisible();
@@ -715,7 +774,7 @@ class App {
     std::string text, deferred, target, separator="\n";
     size_t begin=0, length=0;
     int width=0, size=21;
-    bool rich=false, slice=false, hasDeferred=false;
+    bool rich=false, slice=false, hasDeferred=false, fixedLabelSource=false;
     RichLayout hits;
     std::vector<Hit> links;
     std::vector<size_t> scalarBytes;
@@ -746,7 +805,7 @@ class App {
   void readRich(lv_obj_t *,lv_obj_t *,const Block &,int,int,const RichLayout &);
   void readGroup(lv_obj_t *,const std::string &);
   void readRefresh(ReadRegion &);
-  void readLabel(lv_obj_t *,const std::string &);
+  void readLabel(lv_obj_t *,const std::string &,bool fixedLabelSource=false);
   void readLinkText(lv_obj_t *,const std::string &,const std::string &);
   void readSlice(lv_obj_t *,const std::string &,size_t);
   lv_obj_t *readableLabel(lv_obj_t *,const std::string &,int,int,int,int=-1,uint32_t=theme::palette().text);
@@ -822,7 +881,7 @@ class App {
   const EditorLayout &editorLayout() const;
   const KeyboardDesign &editorDesign() const { editorLayout();return editorDesignCache_; }
   const UiMetrics &editorMetrics() const { editorLayout();return editorMetricsCache_; }
-  mutable std::array<int,13> editorLayoutKey_{};
+  mutable std::array<int,14> editorLayoutKey_{};
   mutable std::unique_ptr<EditorLayout> editorLayoutCache_;
   mutable KeyboardDesign editorDesignCache_;
   mutable UiMetrics editorMetricsCache_;
@@ -848,6 +907,9 @@ class App {
   int64_t officialLayoutAt_=0;
   int officialHeight_=0;
   Json editorLearning_ = Json::array(), editorExact_ = Json::array(), editorPinyinPending_;
+  bool editorEmojiOpen_ = false;
+  size_t editorEmojiGroup_ = 0;
+  lv_obj_t *editorEmojiGrid_ = nullptr;
   bool editorLayoutMenu_ = false, editorLayoutHold_ = false, editorPunctuation_ = false;
   bool editorLeasePaused_ = false;
   std::map<std::string, lv_obj_t *> editorLocalActions_;
@@ -941,6 +1003,16 @@ class App {
   bool editorCanExpand() const;
   bool editorCandidateRow() const;
   void editorAction(const std::string &action);
+  void editorVoiceAction();
+  void editorVoiceResult(const Json &result);
+  void editorVoiceCancel();
+  bool editorVoiceAvailable() const;
+  bool voiceAvailable_ = false;
+  lv_obj_t *editorVoiceLabel_ = nullptr;
+  std::string editorVoiceId_, editorVoiceState_, editorVoicePreview_;
+  uint64_t editorVoiceRevision_ = 0;
+  size_t editorVoiceAnchor_ = 0, editorVoiceCursor_ = 0;
+  bool editorVoiceAll_ = false;
   void editorFinish(bool confirmed);
   void editorOfficial();
   void editorChanged();

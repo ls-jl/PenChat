@@ -388,11 +388,15 @@ void Database::savePending(const std::string &id) {
       std::lock_guard<std::mutex> lock(jobsMutex_);
       failedSaves_.erase(id);
     }
-    if (snapshot["status"] != "streaming")
-      saveEvents_.push("message_saved", {{"session", snapshot["session"]},
-                                         {"message", id},
-                                         {"generation", snapshot["generation"]},
-                                         {"status", snapshot["status"]}});
+    if (snapshot["status"] != "streaming") {
+      Json saved={{"session", snapshot["session"]},{"message",id},
+                  {"generation",snapshot["generation"]},{"status",snapshot["status"]}};
+      if(snapshot["metadata"].contains("_memory_change")) {
+        const auto rows=query("SELECT metadata_json FROM chat_messages WHERE id=?",{id});
+        if(!rows.empty())saved["memory_saved"]=objectField(rows.front(),"metadata_json").value("memory_saved",std::string());
+      }
+      saveEvents_.push("message_saved",std::move(saved));
+    }
   } catch (...) {
     {
       std::lock_guard<std::mutex> lock(jobsMutex_);

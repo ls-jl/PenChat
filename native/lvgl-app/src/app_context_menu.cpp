@@ -65,6 +65,10 @@ lv_obj_t *App::contextMenu(const std::string &kind,int rows,int width) {
   if(modal_)closeHistoryContext();
   contextMenuKind_=kind;popupTracking_=false;
   contextMenuOpening_=lastTouch_.value("pressed",false);
+  // The popup absorbs the release of the press that opened it. Retire the
+  // reader's copy of that contact before it can gate the next composer tap.
+  touchDown_=composerTapAllowed_=pullTrackActivity_=false;
+  readerDown_=readerPointer_=readerVertical_=readerSettle_=readDown_=readSuppressed_=false;
   input_.cancel();
   auto layer=box(kind=="image-delete"?lv_screen_active():screenObj_,0,0,screen_.width,screen_.height,theme::palette().scrim);
   modal_=layer;modalScroll_=nullptr;modalButtons_.clear();
@@ -83,6 +87,11 @@ lv_obj_t *App::contextMenu(const std::string &kind,int rows,int width) {
       self->historyActions_.clear();self->historyContextId_.clear();
       self->refreshHistoryHighlight();
       self->messageActions_.clear();self->messageContextId_.clear();self->messageContextText_.clear();
+      // Actions such as message copy can delete the active popup directly.
+      if(self->view_=="chat"&&self->chatControls_) {
+        lv_obj_set_hidden(self->chatControls_,false);
+        self->updateChatControls(true);
+      }
     }
   },LV_EVENT_DELETE,this);
   const bool portrait=layout().portrait();

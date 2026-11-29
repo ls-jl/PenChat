@@ -1,4 +1,6 @@
+#include "device_profile.h"
 #include "app.hpp"
+#include "chat_memory.hpp"
 #include "menu_action.hpp"
 #include "attachment_layout.hpp"
 #include "icons.hpp"
@@ -52,10 +54,11 @@ void App::toggleAttachments() {
   attachments_ = box(lv_screen_active(),0,0,screen_.width,screen_.height);
   popupKind_ = "attachments";
   lv_obj_set_style_bg_color(attachments_, lv_color_hex(theme::palette().scrim), 0);
-  lv_obj_set_style_bg_opa(attachments_, LV_OPA_50, 0);
+  lv_obj_set_style_bg_opa(attachments_, LV_OPA_TRANSP, 0);
   lv_obj_set_scrollable(attachments_, false);
   menuAction(attachments_, [this] { closeAttachments(); });
-  std::vector<std::string> names{"拍照", "相册", "模型", "推理强度"};
+  const bool photoAvailable=camera::deviceCapabilities().photoCamera;
+  std::vector<std::string> names{photoAvailable?"拍照":"拍照 · 不可用", "相册", "模型", "推理强度"};
   std::vector<std::string> icons{"camera", "album", "settings", "gauge"};
   std::vector<std::string> ids{"camera", "album", "models", "effort", "compress", "summary"};
   names.push_back("压缩上下文（计算中）");
@@ -71,6 +74,11 @@ void App::toggleAttachments() {
   names.push_back(webEnabled(sessionPreferences_, db_.settings()) ? "联网搜索 · 已开启"
                                                                   : "联网搜索 · 已关闭");
   icons.push_back("globe");
+  if(chatMemoryEnabled(db_.settings())) {
+    ids.push_back("memory_pause");
+    names.push_back(sessionPreferences_.value("memory_paused",false)?"恢复本会话记忆":"暂停本会话记忆");
+    icons.push_back("settings");
+  }
   ids.push_back("session_info");
   names.push_back("会话信息");
   icons.push_back("info");
@@ -90,10 +98,17 @@ void App::toggleAttachments() {
   lv_obj_set_scroll_elastic(menu,false);lv_obj_set_scroll_momentum(menu,false);
   for (int i = 0; i < int(names.size()); ++i) {
     const auto actionId = ids[i];
-    std::function<void()> action = [this, actionId] {
+    std::function<void()> action = [this, actionId, photoAvailable] {
       if (actionId == "session_info") {
         if(!finishChatEditorForNavigation())return;
         openSessionInfo();
+        return;
+      }
+      if(actionId=="memory_pause") {
+        const bool paused=!sessionPreferences_.value("memory_paused",false);
+        sessionPreferences_["memory_paused"]=paused;
+        savePreferences();closeAttachments();
+        replyToast(paused?"本会话已暂停记忆":"本会话已恢复记忆");
         return;
       }
       if (actionId == "web") {
@@ -107,6 +122,11 @@ void App::toggleAttachments() {
         return;
       }
       if (actionId == "camera") {
+        if (!photoAvailable) {
+          closeAttachments();
+          modal("独立拍照不可用","此设备尚无已验证的相机路径，可以从相册选择图片。");
+          return;
+        }
         if(!finishChatEditorForNavigation())return;show("camera");
       }
       else if (actionId == "album") {
@@ -178,7 +198,7 @@ void App::toggleAttachments() {
   sessionInfoSession_ = session_;
   sessionInfoData_ = Json::object();
   refreshSessionInfo();
-  motion::present(menu,1,uiMetrics_);
+  motion::present(menu,1,uiMetrics_,LV_OPA_50);
 }
 void App::modelPicker(bool forTitles) {
   closeAttachments();
@@ -189,7 +209,7 @@ void App::modelPicker(bool forTitles) {
   attachments_ = box(portrait?lv_screen_active():screenObj_,layout().gutter(),0,screen_.width-layout().gutter(),screen_.height);
   popupKind_ = forTitles ? "title_models" : "models";
   lv_obj_set_style_bg_color(attachments_, lv_color_hex(theme::palette().scrim), 0);
-  lv_obj_set_style_bg_opa(attachments_, LV_OPA_50, 0);
+  lv_obj_set_style_bg_opa(attachments_, LV_OPA_TRANSP, 0);
   lv_obj_set_scrollable(attachments_, false);
   menuAction(attachments_, [this] { closeAttachments(); });
   int naturalHeight=uiMetrics_.dp(8)+(forTitles?uiMetrics_.dp(48):0),naturalWidth=uiMetrics_.dp(264);
@@ -287,7 +307,7 @@ void App::modelPicker(bool forTitles) {
   if (forTitles && !models.empty())
     label(portrait?panel:attachments_, "长按模型查看完整名称", uiMetrics_.dp(portrait?14:24),
           portrait?y+uiMetrics_.dp(4):screen_.height-uiMetrics_.dp(50), panelWidth-uiMetrics_.dp(28), uiMetrics_.fontSize(UiFont::Detail), theme::palette().muted);
-  motion::present(panel,1,uiMetrics_);
+  motion::present(panel,1,uiMetrics_,LV_OPA_50);
 }
 void App::effortPicker() {
   auto model=currentModel();
@@ -297,7 +317,7 @@ void App::effortPicker() {
   attachments_=box(keepChatEditor()?lv_screen_active():screenObj_,0,0,screen_.width,screen_.height);
   popupKind_="effort";
   lv_obj_set_style_bg_color(attachments_,lv_color_hex(theme::palette().scrim),0);
-  lv_obj_set_style_bg_opa(attachments_,LV_OPA_60,0);
+  lv_obj_set_style_bg_opa(attachments_,LV_OPA_TRANSP,0);
   lv_obj_set_scrollable(attachments_,false);
   menuAction(attachments_,[this]{closeAttachments();});
   const auto safe=popupSafeArea(screen_.width,screen_.height,roundedDisplay_,uiMetrics_);
@@ -334,20 +354,25 @@ void App::effortPicker() {
         }
       });
   lv_obj_set_ext_click_area(slider,uiMetrics_.dp(8));
-  motion::present(panel,1,uiMetrics_);
+  motion::present(panel,1,uiMetrics_,LV_OPA_60);
 }
-void App::historyDrawer() {
+void App::historyDrawer(bool entering) {
   // Only the drawer is replaced when paging, keeping the underlying form/draft.
   if (navigationList_)
     navigationScroll_ = std::max(0, int(lv_obj_get_scroll_y(navigationList_)));
   historyRows_.clear();historyCaptions_.clear();navigationFooter_.clear();
   auto previous = navigation_;
+  const bool light=theme::mode()==theme::Mode::Light;
+  const int drawerShade=light?88:120;
+  const int shadeDuration=light?440:340;
+  const auto shadeColor=light?theme::palette().text:theme::palette().scrim;
+  const int visibleShade=previous?lv_obj_get_style_bg_opa(previous,LV_PART_MAIN):entering?0:drawerShade;
   navigation_ = navigationList_ = navigationActive_ = nullptr;
   if (previous)
     lv_obj_delete(previous);
-  navigation_ = box(screenObj_, 0, 0, screen_.width, screen_.height, 0x000000);
+  navigation_ = box(screenObj_, 0, 0, screen_.width, screen_.height, shadeColor);
   lv_obj_set_scrollable(navigation_, false);
-  lv_obj_set_style_bg_opa(navigation_, 120, 0);
+  lv_obj_set_style_bg_opa(navigation_, visibleShade, 0);
   lv_obj_set_clickable(navigation_, true);
   const int panelWidth = screen_.width * 2 / 3;
   const int listLeft=layout().portrait()?layout().navigationX():uiMetrics_.dp(12);
@@ -433,6 +458,20 @@ void App::historyDrawer() {
                                   lv_obj_get_scroll_bottom(navigationList_)));
   lv_obj_scroll_to_y(navigationList_, std::min(navigationScroll_, end),
                      LV_ANIM_OFF);
+  if(entering) {
+    motion::state(panel)->closing=true;
+    motion::animate(panel,-panelWidth,0,200,[panel](int x) {
+      lv_obj_set_style_translate_x(panel,x,0);
+    },[panel]{motion::state(panel)->closing=false;},lv_anim_path_ease_in_out);
+  }
+  if(visibleShade!=drawerShade) {
+    // The opaque drawer is above the shade. Only the uncovered chat is tinted.
+    auto layer=navigation_;
+    const int duration=shadeDuration*(drawerShade-visibleShade)/drawerShade;
+    motion::animate(layer,visibleShade,drawerShade,duration,[layer](int opacity) {
+      lv_obj_set_style_bg_opa(layer,opacity,0);
+    },{},lv_anim_path_ease_in_out);
+  }
 }
 
 } // namespace penchat

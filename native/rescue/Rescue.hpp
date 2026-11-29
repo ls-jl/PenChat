@@ -11,7 +11,8 @@ struct Config {
 #endif
 };
 Json environment(const std::string &workspace,const std::string &modelPath="/proc/device-tree/model",
-                 const std::string &screenPath="/etc/miniapp/resources/cfg.json");
+                 const std::string &screenPath="/etc/miniapp/resources/cfg.json",
+                 const std::string &alternateTree={});
 void verifyElf(const std::string &,const std::string &platform);
 Json validate(const std::string &,const Json &release,const std::string &platform,std::atomic<bool> &);
 int schema(const std::string &data);

@@ -56,6 +56,46 @@ int main(){
   assert(!surfaceEntering(replacement));
   assert(lv_obj_get_style_translate_y(replacement,LV_PART_MAIN)==0);
   lv_obj_delete(replacement);
+  // Popups share the visible shade when replaced, even during entrance.
+  auto popup=lv_obj_create(screen);
+  lv_obj_set_style_bg_opa(popup,0,0);
+  auto panel=lv_obj_create(popup);
+  motion::present(panel,1,UiMetrics(),128);
+  assert(lv_obj_get_style_bg_opa(popup,LV_PART_MAIN)==0);
+  now+=45;lv_timer_handler();
+  const int shade=lv_obj_get_style_bg_opa(popup,LV_PART_MAIN);
+  assert(shade>0&&shade<128);
+  motion::dismiss(popup,panel);
+  assert(lv_obj_get_style_bg_opa(popup,LV_PART_MAIN)==shade);
+  auto next=lv_obj_create(screen);
+  lv_obj_set_style_bg_opa(next,0,0);
+  motion::present(lv_obj_create(next),1,UiMetrics(),153);
+  assert(lv_obj_get_child_count(screen)==count+1);
+  assert(lv_obj_get_style_bg_opa(next,LV_PART_MAIN)==shade);
+  now+=200;lv_timer_handler();
+  assert(lv_obj_get_style_bg_opa(next,LV_PART_MAIN)==153);
+  lv_obj_delete(next);
+
+  auto drawer=lv_obj_create(screen);
+  lv_obj_remove_style_all(drawer);
+  lv_obj_set_size(drawer,160,160);
+  lv_obj_set_style_bg_opa(drawer,0,0);
+  motion::backdrop(drawer,120,180);
+  now+=45;lv_timer_handler();
+  const int drawerShade=lv_obj_get_style_bg_opa(drawer,LV_PART_MAIN);
+  assert(drawerShade>0&&drawerShade<120);
+  SurfaceSnapshot exit(drawer);lv_obj_delete(drawer);
+  const auto neutralShade=lv_color_hex(0x20242d);
+  exit.show(-160,0,drawerShade,160,{},lv_anim_path_ease_in_out,300,neutralShade);
+  auto exitLayer=lv_obj_get_child(screen,-1);
+  assert(lv_obj_get_style_bg_opa(exitLayer,LV_PART_MAIN)==drawerShade);
+  assert(lv_color_eq(lv_obj_get_style_bg_color(exitLayer,LV_PART_MAIN),neutralShade));
+  now+=170;lv_timer_handler();
+  const int leavingShade=lv_obj_get_style_bg_opa(exitLayer,LV_PART_MAIN);
+  const int remainingX=lv_obj_get_style_translate_x(lv_obj_get_child(exitLayer,0),LV_PART_MAIN);
+  assert(remainingX==-160&&leavingShade<drawerShade&&leavingShade>0);
+  now+=140;lv_timer_handler();motion::finishAll();
+  assert(!motion::retiring()&&lv_obj_get_child_count(screen)==count);
   lv_display_delete(display);lv_deinit();
   std::cout<<"SURFACE_MOTION_REVERSE_SNAPSHOT_REBUILD_AND_CLEANUP_OK\n";
 }

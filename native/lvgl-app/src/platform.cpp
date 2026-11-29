@@ -1,3 +1,4 @@
+#include "emoji.hpp"
 #include "platform.hpp"
 #include "camera_logic.h"
 #include "refresh_policy.hpp"
@@ -124,6 +125,7 @@ void Display::flush(lv_display_t *d, const lv_area_t *, uint8_t *) {
     try {retryPresent();}
     catch(const camera::DisplayUnavailable &) {available_=false;pending_=true;retryPresentAt_=monotonicUs()+100000;}
     catch(const std::exception &e) {
+      if(surface_)std::fprintf(stderr,"DISPLAY_PROBE %s\n",displayInformationJson(surface_->information()).dump().c_str());
       error_=e.what();shown_=false;pending_=false;
       try{surface_->hide();}catch(...){}
     }
@@ -374,6 +376,18 @@ lv_font_t *font(int size, bool bold) {
   f.get_glyph_dsc = [](const lv_font_t *f, lv_font_glyph_dsc_t *d, uint32_t c,
                        uint32_t) {
     auto t = static_cast<Typeface *>(f->user_data);
+    const int emoji=emojiGlyphIndex(c);
+    if(emoji>=0 || c==emojiContinuation) {
+      *d = {};
+      d->resolved_font=f;
+      d->gid.index=c;
+      if(emoji>=0) {
+        d->adv_w=d->box_h=d->box_w=std::min(128,int(f->line_height)-int(f->base_line)+2);
+        d->ofs_y=-2;
+        d->format=LV_FONT_GLYPH_FORMAT_IMAGE;
+      }
+      return true;
+    }
     *d = glyph(t, c).metrics;
     d->resolved_font = f;
     d->gid.index = c;
@@ -382,8 +396,20 @@ lv_font_t *font(int size, bool bold) {
   f.get_glyph_bitmap = [](lv_font_glyph_dsc_t *d,
                           lv_draw_buf_t *) -> const void * {
     auto t = static_cast<Typeface *>(d->resolved_font->user_data);
+    if(d->format==LV_FONT_GLYPH_FORMAT_IMAGE) {
+      auto image=emojiImage(emojiGlyphIndex(d->gid.index),d->box_w);
+      if(!image)return nullptr;
+      d->entry=new std::shared_ptr<const EmojiImage>(std::move(image));
+      return &(*static_cast<std::shared_ptr<const EmojiImage> *>(d->entry))->descriptor;
+    }
     auto &g = glyph(t, d->gid.index);
     return g.pixels.empty() ? nullptr : g.pixels.data();
+  };
+  f.release_glyph=[](const lv_font_t *,lv_font_glyph_dsc_t *d) {
+    if(d->format==LV_FONT_GLYPH_FORMAT_IMAGE && d->entry) {
+      delete static_cast<std::shared_ptr<const EmojiImage> *>(d->entry);
+      d->entry=nullptr;
+    }
   };
   auto raw = t.get();
   fonts.emplace(key, std::move(t));

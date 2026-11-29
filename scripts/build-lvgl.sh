@@ -3,6 +3,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TARGET=${1:-rk3562}
 python3 "$ROOT/scripts/stage-fonts.py"
+python3 "$ROOT/scripts/stage-emoji.py"
 source "$ROOT/scripts/native-target.sh" "$TARGET"
 if [ "$TARGET" != host ]; then bash "$ROOT/scripts/prepare-native-system.sh" "$TARGET"; fi
 python3 "$ROOT/scripts/fetch-lvgl-deps.py"

@@ -8,9 +8,14 @@
 #include "stb_image.h"
 #include "stb_image_write.h"
 #include "util.h"
+#include "../../scanner/src/hardware.hpp"
+#ifdef PENCHAT_NATIVE_DEVICE
+#include "../../scanner/src/hardware_ops.hpp"
+#endif
 #include <cstring>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <unistd.h>
 #include <webp/decode.h>
@@ -41,22 +46,43 @@ void Images::trimCache(size_t incoming) {
     }
   }
 }
+bool Images::current(const Request &request) const {
+  const auto found=pending_.find(request.key);
+  return found!=pending_.end()&&found->second==request.id;
+}
 std::string Images::request(const std::string &path, int w, int h,
-                            bool upscale) {
+                            bool upscale,bool transient) {
   auto key = path + ":" + std::to_string(w) + "x" + std::to_string(h) +
              (upscale ? ":up" : "");
   std::lock_guard<std::mutex> lock(mutex_);
+  const auto transientId=transient?++nextRequest_:0;
+  if(transient)key+=":transient:"+std::to_string(transientId);
   if (stopped_) return key;
-  if (!cache_.count(key) && pending_.insert(key).second) {
+  if (!cache_.count(key)&&!pending_.count(key)) {
     if (queue_.size() >= 64) {
-      pending_.erase(key); trimCache(0); cache_[key] = nullptr; order_.push_back(key);
+      trimCache(0); cache_[key] = nullptr; order_.push_back(key);
       events_.pushLatest("image_error", {{"key", key}, {"error", "图片队列已满，请稍后重新打开"}});
       return key;
     }
-    queue_.push_back({path, key, w, h, upscale});
+    const auto id=transient?transientId:++nextRequest_;
+    pending_.emplace(key,id);
+    queue_.push_back({path,key,w,h,upscale,id});
     condition_.notify_one();
   }
   return key;
+}
+void Images::discard(const std::string &key) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  pending_.erase(key);
+  queue_.erase(std::remove_if(queue_.begin(),queue_.end(),[&](const Request &request) {
+    return request.key==key;
+  }),queue_.end());
+  const auto cached=cache_.find(key);
+  if(cached!=cache_.end()) {
+    if(cached->second)bytes_-=cached->second->pixels.size();
+    cache_.erase(cached);
+    order_.erase(std::remove(order_.begin(),order_.end(),key),order_.end());
+  }
 }
 std::shared_ptr<ImageFrame> Images::get(const std::string &key) {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -132,6 +158,11 @@ void Images::work() {
           path = path.substr(7);
         bytes = fileText(path, 16 * 1024 * 1024);
       }
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(stopped_)return;
+        if(!current(r))continue;
+      }
       int w = 0, h = 0, n = 0;
       const auto *source = reinterpret_cast<const uint8_t *>(bytes.data());
       bool webp = bytes.size() >= 12 && bytes.compare(0, 4, "RIFF") == 0 &&
@@ -181,6 +212,7 @@ void Images::work() {
       {
         std::lock_guard<std::mutex> lock(mutex_);
         if (stopped_) return;
+        if(!current(r))continue;
         auto size = image->pixels.size();
         trimCache(size);
         cache_[r.key] = image;
@@ -192,6 +224,7 @@ void Images::work() {
     } catch (const std::exception &e) {
       std::lock_guard<std::mutex> lock(mutex_);
       if (stopped_) return;
+      if(!current(r))continue;
       trimCache(0);
       cache_[r.key] = nullptr; order_.push_back(r.key);
       pending_.erase(r.key);
@@ -199,33 +232,131 @@ void Images::work() {
     }
   }
 }
-PhotoTransforms Camera::transforms(int pose) const {
+namespace {
+PhotoTransforms opticalCameraTransforms(int pose,bool fixedWorkspace) {
   static const auto calibration = photoCalibration(fileText("/proc/device-tree/model", 4096));
-  auto result=photoTransforms(pose,fixedWorkspace_,calibration.preview);
+  auto result=photoTransforms(pose,fixedWorkspace,calibration.preview);
   result.saved=photoEditorRotation(pose,calibration.editorImage);
   return result;
 }
-void Camera::start() {
+#ifdef PENCHAT_NATIVE_DEVICE
+std::string sharedScanIspStatus() {
+  const auto profile=penchat_scan::detectedScanProfile();
+  if(profile.capture.nodes!=penchat_scan::NodePolicy::RkIspPaths||profile.capture.candidates.empty())return {};
+  const auto &node=profile.capture.candidates.front().first;
+  const auto sysfs="/sys/class/video4linux/"+node.substr(node.find_last_of('/')+1)+"/device";
+  // Resolve only the class-device link of the scanner's admitted capture node.
+  std::vector<char> path(4096);
+  if(!realpath(sysfs.c_str(),path.data()))throw std::runtime_error("无法验证扫描相机的 ISP 路径");
+  const std::string device(path.data());
+  const auto isp=device.substr(device.find_last_of('/')+1);
+  if(isp.compare(0,9,"rkisp-vir")!=0||isp.size()<=9||isp.find_first_not_of("0123456789",9)!=std::string::npos)
+    throw std::runtime_error("无法验证扫描相机的 ISP 路径");
+  return "/proc/"+isp;
+}
+std::string idleStockCamera() {
+  using namespace penchat_scan;
+  using hardware_detail::match;
+  using hardware_detail::read;
+  std::unique_ptr<DIR,decltype(&closedir)> processes(opendir("/proc"),closedir);
+  if(!processes)return {};
+  while(auto entry=readdir(processes.get())) {
+    const auto pid=atoi(entry->d_name);
+    if(pid<=1||!match(pid,"CaptureFrame","CaptureFrame"))continue;
+    const auto base="/proc/"+std::to_string(pid);
+    const auto leader=captureTaskState(read(base+"/stat"));
+    const auto tasks=base+"/task";
+    std::unique_ptr<DIR,decltype(&closedir)> threads(opendir(tasks.c_str()),closedir);
+    if(!leader.valid||!threads)return {};
+    bool seen=false;
+    while(auto task=readdir(threads.get())) {
+      if(atoi(task->d_name)<=0)continue;
+      const auto state=captureTaskState(read(tasks+"/"+task->d_name+"/stat"));
+      if(!state.valid||(state.state!='S'&&state.state!='I'))return {};
+      seen=true;
+    }
+    if(seen&&hardware_detail::startTime(pid)==leader.start)return base+":"+leader.start;
+  }
+  return {};
+}
+#endif
+
+}
+struct Camera::Worker {
+  Events events_;
+  std::mutex mutex_;
+  std::shared_ptr<ImageFrame> frame_;
+  std::atomic<bool> stop_{false},save_{false},finished_{false};
+  const uint64_t generation_;
+  const std::string directory_,workspace_;
+  const bool fixedWorkspace_;
+  std::atomic<int> previewWidth_{0},previewHeight_{0};
+  std::atomic<int> orientation_{0},manualOrientation_{-1},captureOrientation_{0};
+
+  Worker(uint64_t generation,std::string directory,std::string workspace,bool fixedWorkspace)
+      : generation_(generation),directory_(std::move(directory)),workspace_(std::move(workspace)),
+        fixedWorkspace_(fixedWorkspace) {}
+  void work();
+};
+PhotoTransforms Camera::transforms(int pose) const {
+  return opticalCameraTransforms(pose,fixedWorkspace_);
+}
+Camera::~Camera() {
   stop();
-  stop_ = false;
-  save_ = false;
-  thread_ = std::thread([this] { work(); });
+  // A kernel ioctl can remain blocked after cancellation. The worker owns its
+  // events and frame memory, so application teardown never waits on that ioctl.
+  if(thread_.joinable())thread_.detach();
+}
+bool Camera::busy() const {return worker_&&!worker_->finished_;}
+bool Camera::active() const {return busy()&&!worker_->stop_;}
+void Camera::poll() {
+  if(!worker_)return;
+  const bool finished=worker_->finished_;
+  for(auto &event:worker_->events_.drain()) {
+    if(worker_->stop_) {
+      if(event.type=="photo")unlink(event.data.value("path",std::string()).c_str());
+    } else events_.push(std::move(event.type),std::move(event.data));
+  }
+  if(finished) {
+    thread_.join();
+    worker_.reset();
+  }
+}
+void Camera::start() {
+  poll();
+  if(worker_)return;
+  auto worker=std::make_shared<Worker>(++generation_,directory_,workspace_,fixedWorkspace_);
+  worker->previewWidth_=previewWidth_;worker->previewHeight_=previewHeight_;
+  worker->orientation_=orientation_;worker->manualOrientation_=manualOrientation_;
+  thread_=std::thread([worker] {worker->work();worker->finished_=true;});
+  worker_=std::move(worker);
 }
 void Camera::stop() {
-  ++generation_;
-  stop_ = true;
-  save_ = false;
-  if (thread_.joinable())
-    thread_.join();
-  std::lock_guard<std::mutex> lock(mutex_);
-  frame_.reset();
+  if(!worker_)return;
+  if(!worker_->stop_.exchange(true))++generation_;
+  worker_->save_=false;
+  poll();
+}
+void Camera::previewSize(int width,int height) {
+  previewWidth_=width;previewHeight_=height;
+  if(worker_){worker_->previewWidth_=width;worker_->previewHeight_=height;}
+}
+void Camera::orientation(bool automatic,int angle) {
+  orientation_=angle;manualOrientation_=automatic?-1:angle;
+  if(worker_){worker_->orientation_=orientation_;worker_->manualOrientation_=manualOrientation_;}
+}
+void Camera::capture(int angle) {
+  if(!active())return;
+  worker_->captureOrientation_=photoTransforms(angle,fixedWorkspace_).saved;
+  worker_->save_=true;
 }
 std::shared_ptr<ImageFrame> Camera::frame() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  return frame_;
+  if(!active())return {};
+  std::lock_guard<std::mutex> lock(worker_->mutex_);
+  return worker_->frame_;
 }
-void Camera::work() {
-  const auto generation=generation_.load();
+void Camera::Worker::work() {
+  const auto generation=generation_;
   auto event=[this,generation](const std::string &name,Json data){data["generation"]=generation;events_.push(name,std::move(data));};
   camera::Capture capture;
   int sensorSession = 0;
@@ -236,6 +367,11 @@ void Camera::work() {
   // not published to either reader. The pool dies when the camera worker exits.
   std::array<std::shared_ptr<ImageFrame>,3> previews;
   try {
+#ifndef PENCHAT_NATIVE_DEVICE
+    if(const auto delay=getenv("PENCHAT_TEST_CAMERA_OPEN_DELAY_MS"))
+      std::this_thread::sleep_for(std::chrono::milliseconds(std::max(0,std::min(10000,atoi(delay)))));
+#endif
+    if(stop_)return;
     if(!camera::deviceCapabilities().photoCamera)
       throw std::runtime_error("此机型没有独立拍照设备，可使用笔头扫描或相册");
     const auto boardModel=fileText("/proc/device-tree/model",4096);
@@ -250,10 +386,28 @@ void Camera::work() {
       event("camera_sensor", {{"available",sensor.ok}});
     }
 #endif
-    if (!capture.open("", 960, 720))
-      throw std::runtime_error(capture.lastError());
-    event("camera_started",
-                 {{"width", capture.width()}, {"height", capture.height()}});
+#ifdef PENCHAT_NATIVE_DEVICE
+    const auto stockIsp=sharedScanIspStatus();
+    if(!stockIsp.empty()) {
+      // A zero frame counter is normal while the pen is idle. Require a
+      // registered output and the same sleeping stock capture thread group on
+      // successive observations, without opening another virtual ISP node.
+      const auto deadline=ticks()+3000;
+      std::string previousOwner;
+      while(!stop_) {
+        const auto status=fileText(stockIsp,64*1024);
+        auto owner=status.find("\nOutput ")!=std::string::npos?idleStockCamera():std::string();
+        if(!owner.empty()&&owner==previousOwner)break;
+        if(ticks()>=deadline)throw std::runtime_error("系统扫描相机仍在初始化，请返回后重试");
+        previousOwner=std::move(owner);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+    }
+#endif
+    if(!stop_) {
+      if(!capture.open("",960,720))throw std::runtime_error(capture.lastError());
+      event("camera_started",{{"width",capture.width()},{"height",capture.height()}});
+    }
     while (!stop_) {
       if (sensorSession && ticks() >= nextSensor) {
         nextSensor = ticks()+200;
@@ -327,7 +481,7 @@ void Camera::work() {
         }
         if(!frame){source->release(f.index);continue;}
         frame->cameraPose=orientation_.load();
-        frame->rotation=transforms(frame->cameraPose).preview;
+        frame->rotation=opticalCameraTransforms(frame->cameraPose,fixedWorkspace_).preview;
         const int rotatedW=frame->rotation%180?f.height:f.width;
         const int rotatedH=frame->rotation%180?f.width:f.height;
         // Every photo-capable board fits once to its actual viewport. A fixed
@@ -397,7 +551,7 @@ void Camera::work() {
         const int pose = captureOrientation_;
         // Normalize the photo once before the first JPEG encode. Crop then
         // displays and saves the same pixels without any UI-only rotation.
-        const int angle = transforms(pose).saved;
+        const int angle = opticalCameraTransforms(pose,fixedWorkspace_).saved;
         const int photoW = angle % 180 ? f.height : f.width;
         const int photoH = angle % 180 ? f.width : f.height;
         if (angle) rgb = rotatePhoto(rgb,f.width,f.height,angle);

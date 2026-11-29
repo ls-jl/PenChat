@@ -6,6 +6,7 @@
 namespace penchat_scan {
 CaptureProfile detectedScanProfile();
 Json scanLeaseSnapshot();
+void snapshotReservedScanFormats(Json &lease);
 int acquireScanProcessLock(unsigned waitMs = 0);
 bool validScanProcessLock(int fd);
 void restoreScanLease(const Json &snapshot) noexcept;
@@ -29,6 +30,7 @@ public:
   void open(const Json &lease);
   void beforeRestore(std::function<void()> hook) override { beforeRestore_=std::move(hook); }
   void reserve(const Json &lease) override;
+  const Json &reservedLease() const override { return lease_; }
   void start() override;
   void close() noexcept override;
   void cameraToOcr() override;

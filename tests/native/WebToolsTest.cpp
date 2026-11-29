@@ -10,6 +10,14 @@ int main() {
   const auto prompt=chatInstructions(custom,true);
   assert(prompt.find("PenChat_APPLICATION_RULES_V1")==0 && prompt.find(custom)!=std::string::npos);
   assert(chatInstructions(custom,false).find("Page IDs expire")==std::string::npos);
+  for(bool web:{false,true}) {
+    const auto rules=chatInstructions(custom,web);
+    const auto math=rules.find("standard LaTeX");
+    const auto fraction=rules.find("\\frac for fractions",math);
+    const auto multiplication=rules.find("\\cdot or implicit multiplication",fraction);
+    const auto code=rules.find("keeping inline code and code blocks in their original programming syntax",multiplication);
+    assert(math<fraction && fraction<multiplication && multiplication<code && code<rules.find(custom));
+  }
   assert(prompt.find("Never emit")==std::string::npos);
   assert(prompt.find("remain allowed")==std::string::npos);
   const std::string raw=u8"Useful text\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"web_open\">";

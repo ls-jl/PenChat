@@ -123,7 +123,7 @@ struct ProfileRegistration {
   bool sensorToken = false;
   CaptureProfile profile;
 };
-inline const std::array<ProfileRegistration,5> &scanProfiles() {
+inline const std::array<ProfileRegistration,6> &scanProfiles() {
   static const auto profiles=[] {
     CaptureProfile orange{"orange-sc2356","sc2356",496,360};
     orange.inference.runtime=RuntimeKind::PrivateRknn;
@@ -135,6 +135,16 @@ inline const std::array<ProfileRegistration,5> &scanProfiles() {
     y02.inference.compatibility=RuntimeCompatibility::Y02Dma091;
     y02.inference.runtime=RuntimeKind::PrivateRknn;
     y02.inference.privateLibrary="librknnrt-rk3562.so";
+    CaptureProfile y02Variant{"y02-1-sc2356","sc2356",640,360};
+    y02Variant.capture={StartupPolicy::StandardFirst,ScanBoundary::TimestampWindow,
+      NodePolicy::RkIspPaths,{{"/dev/video23","rkisp_selfpath"}},CaptureFormat::Nv12};
+    y02Variant.light=ScanLight::ConfiguredGpio;
+    y02Variant.boardIo={"RK3562_Y02-1_V0","ir_gpio_number","white_gpio_number",
+      {"led_control"},{"adc-keys"},134,102,GpioOwnership::TrackExport,KeyDiscovery::NameAndCode};
+    y02Variant.homeName="adc-keys";
+    y02Variant.optics={OpticalRotation::CounterClockwise90,CalibrationKind::Neutral,"","","y02-1-sc2356-native-neutral-v1"};
+    y02Variant.inference.runtime=RuntimeKind::PrivateRknn;
+    y02Variant.inference.privateLibrary="librknnrt-rk3562.so";
     CaptureProfile y07{"y07-sc2356","sc2356",752,440};
     y07.light=ScanLight::LedClass;
     y07.ledBrightness="/sys/class/leds/flash-led-gpio/brightness";
@@ -165,8 +175,9 @@ inline const std::array<ProfileRegistration,5> &scanProfiles() {
     s6.optics.liftDarkPaper=true;
     s6.inference={RuntimeKind::Cvi,RuntimeCompatibility::None,"pintu_rgb32_int8.cvimodel",""};
     s6.handoff={false,true,true};
-    return std::array<ProfileRegistration,5>{{
+    return std::array<ProfileRegistration,6>{{
       {"ORANGE","sc2356",false,orange}, {"RK3562 Y02 ","sc035gs",false,y02},
+      {"RK3562 Y02-1 ","sc2356",true,y02Variant},
       {"RK3562 Y07 ","sc2356",false,y07}, {"RK3562 MELON ","ov7251",true,melon},
       {"Cvitek Cv1826 for Youdao Plum V0 version","PIXART_PAG7920_MIPI_240P_100FPS_10BIT",false,s6}}};
   }();

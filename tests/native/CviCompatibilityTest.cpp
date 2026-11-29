@@ -14,6 +14,8 @@ int main(){
   assert(identify("Other model",compatible).family==Family::Cvi);
   for(const auto &model:{"notcv1826","cv18260","cv1826fake","cvi","Plum","RISC-V unknown","cv1",""})assert(identify(model).family==Family::Unknown);
   assert(identify("RK3562 Y02","cvitek,cv1826").family==Family::Ambiguous);
+  assert(identify("Cvitek Cv1826","rockchip,rk3562").family==Family::Ambiguous);
+  assert(identify("RK3562 Y02","rockchip,rk3566").soc=="rk3566");
   assert(identify("RK3562 Y07").family==Family::Rockchip);
   assert(identify("prefixrk3562").family==Family::Unknown);
   const auto &profiles=penchat_compositor::firmwareProfiles();assert(!profiles.empty());

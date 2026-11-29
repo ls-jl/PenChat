@@ -1,3 +1,4 @@
+#include "emoji.hpp"
 #include "app.hpp"
 #include "surface_motion.hpp"
 #include "empty_state.hpp"
@@ -11,6 +12,23 @@
 namespace penchat {
 namespace {
 constexpr uint64_t layoutHoldMs=500;
+constexpr char emojiTabPrefix[]="emoji-tab:";
+void emojiKeyGlyph(lv_obj_t *button,const std::string &value,int size) {
+  const auto bitmap=emojiImage(emojiIndex(value),size);
+  if(!bitmap) {
+    lv_label_set_text(lv_obj_get_child(button,0),value.c_str());
+    return;
+  }
+  auto image=lv_image_create(button);
+  auto owner=new std::shared_ptr<const EmojiImage>(bitmap);
+  lv_image_set_src(image,&bitmap->descriptor);
+  lv_obj_center(image);
+  lv_obj_add_event_cb(image,[](lv_event_t *event) {
+    auto holder=static_cast<std::shared_ptr<const EmojiImage> *>(lv_event_get_user_data(event));
+    lv_image_cache_drop(&(*holder)->descriptor);
+    delete holder;
+  },LV_EVENT_DELETE,owner);
+}
 int keyboardClusterWidth(lv_obj_t *label,size_t first,size_t last) {
   const char *text=lv_label_get_text(label),*begin=text,*end=text;
   for(size_t index=0;*end&&index<last;++index) {
@@ -34,9 +52,9 @@ std::string keyboardPunctuation(const std::string &key,bool chinese,int mode) {
 }
 const EditorLayout &App::editorLayout() const {
   const int official=officialDocked_&&keyboard_?officialHeight_:0;
-  const std::array<int,13> key{{screen_.width,screen_.height,editorSelectionOnly_,editorInlineChat_,
+  const std::array<int,14> key{{screen_.width,screen_.height,editorSelectionOnly_,editorInlineChat_,
     editorSwapSides_,editorCompactExpanded_,editor_.secret,roundedDisplay_,official,
-    uiMetrics_.densityPercent(),uiMetrics_.scalePercent(),uiMetrics_.textPercent(),officialShortcut_}};
+    uiMetrics_.densityPercent(),uiMetrics_.scalePercent(),uiMetrics_.textPercent(),officialShortcut_,editorVoiceAvailable()}};
   if(editorLayoutCache_&&key==editorLayoutKey_){++editorLayoutCacheHits_;return *editorLayoutCache_;}
   const int requested=int(std::lround(uiMetrics_.factor()*100));
   for(int percent=requested;percent>=std::min(100,requested);--percent) {
@@ -44,7 +62,7 @@ const EditorLayout &App::editorLayout() const {
     auto design=resolveKeyboardDesign(keyboardDesign(),metrics);
     auto candidate=std::unique_ptr<EditorLayout>(new EditorLayout(screen_.width,screen_.height,
       editorSelectionOnly_,editorInlineChat_,editorSwapSides_,editorCompactExpanded_,editor_.secret,
-      design,roundedDisplay_,metrics,officialShortcut_));
+      design,roundedDisplay_,metrics,officialShortcut_,editorVoiceAvailable()));
     bool fits=true;
     if((percent!=100 || uiMetrics_.textPercent()!=100) && !editorSelectionOnly_) {
       fits=candidate->keyTop>=0 && candidate->rowHeight>0 && candidate->bottomHeight>0 &&
@@ -197,7 +215,7 @@ void App::edit(const std::string &text, const std::string &placeholder,
   if(!reuse)editorKeyboardId_=uid("keyboard");
   editorTransfer_=false;
   editorLearning_=editorExact_=Json::array();editorPinyinPending_=Json();
-  editorLayoutMenu_=editorPunctuation_=false;
+  editorLayoutMenu_=editorPunctuation_=editorEmojiOpen_=false;
   editorClipboardOpen_=editorClipboardConfirm_=false;
   editorOcrMulti_=ocrMultilinePreferred_&&editorMultiLineSupported_;
   editorOcrActive_=editorOcrBusy_=editorOcrShown_=false; editorOcrCapture_=editorOcrInserted_=0;
@@ -242,6 +260,8 @@ void App::editorBuild() {
   ++editorBuildCount_;
   if (!editorCanExpand()) editorExpanded_ = false;
   const auto layout=editorLayout();
+  const int emojiScroll=editorEmojiGrid_?lv_obj_get_scroll_y(editorEmojiGrid_):0;
+  editorEmojiGrid_=nullptr;
   const bool followCompactCaret=layout.compactFull&&editorFollowCursor_;
   editorRebuild_=editorRefreshPending_=false;
   editorPreeditLabel_=editorChoices_=editorExpand_=editorExactList_=editorQueryLabel_=editorPreeditViewport_=nullptr;
@@ -249,7 +269,7 @@ void App::editorBuild() {
   editorCompactIcon_=-1;
   editorMagnify(false);
   const bool preserveTextScroll=editorText_&&(!editorFollowCursor_||
-      editor_.text==lv_textarea_get_text(editorText_));
+      emojiEditorText(editor_.text)==lv_textarea_get_text(editorText_));
   if(editorText_&&!editorRestoreViewScroll_) editorTextScroll_=lv_obj_get_scroll_y(editorText_);
   const int preservedTextScroll=editorRestoreViewScroll_?editorCompactScroll_[editorCompactExpanded_?1:0]:editorTextScroll_;
   const bool viewScroll=editorRestoreViewScroll_;editorRestoreViewScroll_=false;
@@ -287,6 +307,7 @@ void App::editorBuild() {
     return b;
   };
   if(!editorSelectionOnly_) {
+  if(!editorEmojiOpen_&&editorVoiceId_.empty()) {
     const bool nine=editor_.mode==0&&editor_.layout==2&&!editor_.secret;
     const auto keys=keyboardKeys(editor_.mode,nine,layout.view(),editorMetrics());
     for(const auto &placement:layout.placeKeys(keys)) {
@@ -299,6 +320,7 @@ void App::editorBuild() {
       lv_obj_set_scroll_dir(filter,LV_DIR_VER);lv_obj_set_scroll_elastic(filter,false);
       editorExactList_=filter;
     }
+  }
   auto editorPanel=box(editorRoot_,layout.editorPanelX(),layout.panelTop,layout.editorPanelWidth(),layout.portrait?layout.keyTop-editorMetrics().dp(6)-layout.panelTop:layout.height,editorDesign().background); lv_obj_set_scrollable(editorPanel,false);
   // Composition/candidates never resize the keys; actions share a bottom baseline.
   if(!layout.docked)lv_obj_move_background(editorPanel);
@@ -314,6 +336,9 @@ void App::editorBuild() {
       lv_obj_set_style_bg_opa(b,LV_OPA_TRANSP,0);attachIcon(b,"keyboard-done",theme::palette().text,editorDesign().icons.utilityScale, editorMetrics());
       // Grow only the invisible target; leave space below the Enter key.
       lv_obj_set_ext_click_area(b,editorDesign().controls.finishTouchGrow);
+    }
+    if(actionName=="voice") {
+      attachIcon(b,editorVoiceId_.empty()?"microphone":"stop",editorDesign().style(KeyboardRole::Auxiliary).foreground,editorDesign().icons.controlScale,editorMetrics());
     }
     if(actionName=="official"&&layout.compactFull)attachIcon(b,"keyboard",editorDesign().style(KeyboardRole::Auxiliary).foreground,editorDesign().icons.controlScale, editorMetrics());
     if(actionName=="clipboard"&&!layout.compactFull)attachIcon(b,"clipboard",editorDesign().style(KeyboardRole::Auxiliary).foreground,editorDesign().icons.controlScale, editorMetrics());
@@ -369,7 +394,7 @@ void App::editorBuild() {
     lv_obj_set_style_text_color(editorText_,lv_color_hex(theme::palette().muted),LV_PART_TEXTAREA_PLACEHOLDER);
     lv_obj_set_style_text_opa(editorText_,LV_OPA_COVER,LV_PART_TEXTAREA_PLACEHOLDER);
   }
-  lv_textarea_set_text(editorText_,editor_.text.c_str());
+  lv_textarea_set_text(editorText_,emojiEditorText(editor_.text).c_str());
   lv_textarea_set_cursor_pos(editorText_,editor_.cursor);
   lv_obj_add_state(editorText_,LV_STATE_FOCUSED);
   lv_textarea_set_cursor_click_pos(editorText_,false);
@@ -460,6 +485,111 @@ void App::editorBuild() {
       auto del=editorButton(list,"",width-editorMetrics().dp(52),cy,editorMetrics().dp(44),editorMetrics().dp(44),[action,i]{action("clip-delete:"+std::to_string(i));},KeyboardRole::Auxiliary,KeyboardFont::Editor,KeyboardVariant::SolidControl);attachIcon(del,"trash",theme::palette().muted, 1.f, editorMetrics());cy+=editorMetrics().dp(50);
     }
   }
+  if(!editorVoiceId_.empty()) {
+    const auto &metrics=editorMetrics();
+    const int width=std::min(layout.width-metrics.dp(16),metrics.dp(400));
+    auto placement=layout.floatingPopup((layout.width-width)/2,layout.keyTop+metrics.dp(6),width,metrics.dp(54));
+    auto panel=box(editorRoot_,placement.x,placement.y,placement.width,placement.height,editorDesign().popupBackground);
+    lv_obj_set_scrollable(panel,false);
+    lv_obj_set_clickable(panel,true);
+    const int cancel=metrics.dp(70);
+    const auto title=editorVoicePreview_.empty()?editorVoiceState_:editorVoicePreview_;
+    auto status=label(panel,emojiEditorText(title),metrics.dp(8),metrics.dp(10),placement.width-cancel-metrics.dp(14),
+                      editorFontSize(KeyboardFont::Editor),editorDesign().style(KeyboardRole::Input).foreground);
+    lv_label_set_long_mode(status,LV_LABEL_LONG_MODE_DOTS);
+    editorVoiceLabel_=status;
+    lv_obj_add_event_cb(status,[](lv_event_t *event) {
+      auto app=static_cast<App *>(lv_event_get_user_data(event));
+      if(app->editorVoiceLabel_==lv_event_get_target_obj(event))app->editorVoiceLabel_=nullptr;
+    },LV_EVENT_DELETE,this);
+    editorLocalActions_["voice-cancel"]=editorButton(panel,"取消",placement.width-cancel,0,cancel,placement.height,
+        [action]{action("voice-cancel");},KeyboardRole::Auxiliary,KeyboardFont::Menu);
+  }
+  if(editorEmojiOpen_&&!emojiKeyboard().empty()) {
+    const auto &catalog=emojiKeyboard();
+    const auto &group=catalog.at(editorEmojiGroup_);
+    const auto bounds=layout.emojiPanel();
+    const int width=bounds.width,height=bounds.height;
+    const auto &metrics=editorMetrics();
+    const int gap=metrics.dp(2);
+    const int minWidth=(UiMetrics::minimumTouchTarget()*256+layout.scaleX()-1)/layout.scaleX();
+    const int minHeight=(UiMetrics::minimumTouchTarget()*256+layout.scaleY()-1)/layout.scaleY();
+    const AppLayout safe{layout.width,layout.height,layout.rounded,metrics};
+    const int usableHeight=layout.portrait?std::min(height,layout.height-bounds.y-safe.safeBottom()):height;
+    const int row=std::max(1,std::min({metrics.touchTarget(),usableHeight/3,
+                                    std::max(usableHeight/4,minHeight+gap)}));
+    const int columns=std::max(1,width/std::max(minWidth+gap,metrics.dp(44)));
+    auto panel=box(editorRoot_,bounds.x,bounds.y,width,height,editorDesign().background);
+    lv_obj_set_scrollable(panel,false);
+    lv_obj_set_clickable(panel,true);
+    auto item=[&](lv_obj_t *parent,int x,int y,int w,const std::string &command) {
+      auto button=editorButton(parent,"",x,y,std::max(1,w-gap),std::max(1,row-gap),
+        [action,command]{action(command);},KeyboardRole::Auxiliary,KeyboardFont::Menu,KeyboardVariant::SolidControl);
+      editorLocalActions_[command]=button;
+      return button;
+    };
+    const int buttonWidth=std::min(width/4,std::max(minWidth+gap,metrics.dp(56)));
+    const auto foreground=editorDesign().style(KeyboardRole::Auxiliary).foreground;
+    auto close=item(panel,0,0,buttonWidth,"emoji-close");
+    attachIcon(close,"back",foreground,1.f,metrics);
+    const int footerY=usableHeight-row;
+    const int inset=std::max(0,layout.safety().sideInset(bounds.y+footerY,row)-bounds.x);
+    const int tabWidth=std::max(1,width-2*inset-buttonWidth);
+    auto tabs=box(panel,inset,footerY,tabWidth,row,editorDesign().background);
+    lv_obj_set_scroll_dir(tabs,LV_DIR_HOR);
+    lv_obj_set_scroll_elastic(tabs,false);
+    lv_obj_set_scrollbar_mode(tabs,LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_set_style_height(tabs,metrics.dp(2),LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_color(tabs,lv_color_hex(theme::palette().muted),LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_opa(tabs,LV_OPA_70,LV_PART_SCROLLBAR);
+    const int count=int(catalog.size()), stripWidth=std::max(tabWidth,count*(minWidth+gap));
+    const bool scrolling=stripWidth>tabWidth;
+    lv_obj_set_scrollable(tabs,scrolling);
+    const int tabGlyphSize=std::max(1,std::min({metrics.dp(24),row-2*gap,stripWidth/count-2*gap,128}));
+    lv_obj_t *selectedTab=nullptr;
+    int left=0;
+    for(int i=0;i<count;++i) {
+      const int next=stripWidth*(i+1)/count;
+      const bool selected=size_t(i)==editorEmojiGroup_;
+      auto tab=item(tabs,left,0,next-left,emojiTabPrefix+std::to_string(i));
+      emojiKeyGlyph(tab,catalog[i].items.front(),tabGlyphSize);
+      if(selected) {
+        selectedTab=tab;
+        lv_obj_set_style_border_side(tab,LV_BORDER_SIDE_BOTTOM,0);
+        lv_obj_set_style_border_width(tab,metrics.dp(2),0);
+        lv_obj_set_style_border_color(tab,lv_color_hex(theme::palette().accent),0);
+      }
+      left=next;
+    }
+    if(selectedTab&&scrolling) {
+      lv_obj_update_layout(tabs);
+      lv_obj_scroll_to_view(selectedTab,LV_ANIM_OFF);
+    }
+    auto erase=item(panel,width-inset-buttonWidth,footerY,buttonWidth,"delete");
+    attachIcon(erase,"delete",foreground,1.f,metrics);
+    auto grid=box(panel,0,row,width,std::max(1,footerY-row),editorDesign().background);
+    editorEmojiGrid_=grid;
+    lv_obj_add_event_cb(grid,[](lv_event_t *event) {
+      auto app=static_cast<App *>(lv_event_get_user_data(event));
+      if(app->editorEmojiGrid_==lv_event_get_target_obj(event))app->editorEmojiGrid_=nullptr;
+    },LV_EVENT_DELETE,this);
+    lv_obj_set_scroll_dir(grid,LV_DIR_VER);
+    lv_obj_set_scroll_chain_ver(grid,false);
+    lv_obj_set_scroll_elastic(grid,false);
+    lv_obj_set_scrollbar_mode(grid,LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_set_style_width(grid,metrics.dp(2),LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_color(grid,lv_color_hex(theme::palette().muted),LV_PART_SCROLLBAR);
+    lv_obj_set_style_bg_opa(grid,LV_OPA_70,LV_PART_SCROLLBAR);
+    const int glyphSize=std::max(1,std::min({metrics.dp(28),row-2*gap,width/columns-2*gap,128}));
+    for(size_t i=0;i<group.items.size();++i) {
+      const int column=int(i)%columns,line=int(i)/columns;
+      const int x=column*width/columns;
+      const auto &value=group.items[i];
+      auto button=item(grid,x,line*row,(column+1)*width/columns-x,"emoji-insert:"+value);
+      emojiKeyGlyph(button,value,glyphSize);
+    }
+    if(emojiScroll>0)lv_obj_scroll_to_y(grid,emojiScroll,LV_ANIM_OFF);
+  }
   if(editorLayoutMenu_||editorPunctuation_) {
     auto backdrop=box(editorRoot_,0,0,editorLayout().width,editorLayout().height,theme::palette().keyboardCanvas);
     lv_obj_set_style_bg_opa(backdrop,LV_OPA_TRANSP,0);lv_obj_set_scrollable(backdrop,false);
@@ -469,6 +599,11 @@ void App::editorBuild() {
       app->events_.push("editor_action",{{"id",app->editor_.id},{"action","layout-close"}});
     },LV_EVENT_CLICKED,this);
     const bool layouts=editorLayoutMenu_;
+    const bool emojiAvailable=!editor_.secret&&!editorEnglishOnly_&&!emojiKeyboard().empty();
+    std::vector<std::pair<std::string,std::string>> layoutItems{
+      {"26键拼音","layout:0"},{"English","layout:1"},{"9键拼音","layout:2"}};
+    if(emojiAvailable)layoutItems.emplace_back("表情符号","emoji-open");
+    if(!officialShortcut_)layoutItems.emplace_back("有道输入法","official");
     auto popup=layout.floatingPopup(layout.keyInset+editorMetrics().dp(100),layout.bottomY-editorMetrics().dp(160),editorMetrics().dp(304),editorMetrics().dp(156));
     const auto &popupStyle=editorDesign().popups;
     const int rowHeight=layout.portrait?popupStyle.portraitMenuRow:popupStyle.menuRow,padding=layout.portrait?popupStyle.portraitMenuPadding:popupStyle.menuPadding;
@@ -476,23 +611,40 @@ void App::editorBuild() {
       auto globe=layout.globeKey();
       for(const auto &key:editorKeys_)if(key.value=="language")globe={key.x,key.y,key.w,key.h};
       const int width=layout.portrait?std::min(popupStyle.portraitMenuWidth,screen_.width-2*this->layout().safeSide()):popupStyle.menuWidth;
-      const int height=std::min(layout.height-editorMetrics().dp(8),(officialShortcut_?3:4)*rowHeight+2*padding);
+      const AppLayout safe{layout.width,layout.height,false,editorMetrics()};
+      const int top=std::max(layout.popupMetrics.safeMargin,safe.safeTop());
+      const int minimumHeight=rowHeight+2*padding;
+      int height=std::min(layout.height-editorMetrics().dp(8),int(layoutItems.size())*rowHeight+2*padding);
+      int bottom=globe.y-popupStyle.menuGap;
+      const auto official=editorLocalActions_.find("official");
+      if(official!=editorLocalActions_.end()&&!layout.compactFull) {
+        const int limit=lv_obj_get_y(official->second)-editorMetrics().dp(4);
+        if(limit-top>=minimumHeight && bottom-height<=limit && bottom>limit)
+          bottom=limit;
+      }
+      if(bottom-top>=minimumHeight)height=std::min(height,bottom-top);
       popup=layout.floatingPopup(layout.portrait?this->layout().safeSide():globe.x-editorMetrics().dp(16),
-                                  globe.y-popupStyle.menuGap-height,width,height);
+                                  bottom-height,width,height);
     }
     auto panel=box(editorRoot_,popup.x,popup.y,popup.width,popup.height,editorDesign().popupBackground);
     lv_obj_set_style_radius(panel,layouts?(layout.portrait?popupStyle.portraitMenuRadius:popupStyle.menuRadius):popupStyle.radius,0);
     lv_obj_set_scrollable(panel,layouts);lv_obj_set_scroll_dir(panel,LV_DIR_VER);
     lv_obj_set_scroll_elastic(panel,false);lv_obj_set_scroll_chain_ver(panel,false);
-    if(layouts)stylePopupPanel(panel,layout.portrait);
     if(layouts) {
-      const char *names[]={"26键拼音","English","9键拼音","有道输入法"};
-      for(int i=0;i<(officialShortcut_?3:4);++i) {
-        const auto command=i==3?std::string("official"):"layout:"+std::to_string(i);
+      stylePopupPanel(panel,layout.portrait);
+      lv_obj_set_scrollbar_mode(panel,LV_SCROLLBAR_MODE_AUTO);
+      lv_obj_set_style_width(panel,editorMetrics().dp(3),LV_PART_SCROLLBAR);
+      lv_obj_set_style_bg_color(panel,lv_color_hex(theme::palette().muted),LV_PART_SCROLLBAR);
+      lv_obj_set_style_bg_opa(panel,LV_OPA_COVER,LV_PART_SCROLLBAR);
+      lv_obj_set_style_radius(panel,editorMetrics().dp(2),LV_PART_SCROLLBAR);
+      lv_obj_set_style_pad_right(panel,editorMetrics().dp(3),LV_PART_SCROLLBAR);
+      lv_obj_set_style_pad_ver(panel,editorMetrics().dp(6),LV_PART_SCROLLBAR);
+      for(size_t i=0;i<layoutItems.size();++i) {
+        const auto &command=layoutItems[i].second;
         const int itemHeight=rowHeight-(layout.portrait?editorMetrics().dp(8):editorMetrics().dp(4));
-        auto item=editorButton(panel,names[i],padding,padding+i*rowHeight,popup.width-2*padding,itemHeight,
+        auto item=editorButton(panel,layoutItems[i].first,padding,padding+int(i)*rowHeight,popup.width-2*padding,itemHeight,
                          [action,command]{action(command);},KeyboardRole::Menu,KeyboardFont::Menu,KeyboardVariant::Default,
-                         i<3&&editor_.layout==i,LV_TEXT_ALIGN_LEFT);
+                         i<3&&editor_.layout==int(i),LV_TEXT_ALIGN_LEFT);
         lv_obj_set_style_radius(item,itemHeight/2,0);
         auto caption=lv_obj_get_child(item,0);lv_obj_set_style_text_font(caption,font(editorFontSize(KeyboardFont::Menu)),0);
         lv_obj_set_width(caption,popup.width-2*padding-editorMetrics().dp(24));lv_obj_align(caption,LV_ALIGN_LEFT_MID,editorMetrics().dp(16),0);
@@ -671,8 +823,8 @@ void App::editorCompactView(bool expanded) {
 uint64_t App::editorPaintKey() const {
   uint64_t key=uint64_t(editor_.layout+editor_.mode*4+editor_.shift*16);
   const bool flags[]={editorSelectionOnly_,editor_.secret,editor_.reveal,editorExpanded_,editorClipboardOpen_,
-    editorLayoutMenu_,editorPunctuation_,editorCompactExpanded_,editorToolsOpen_,
-    editorOcrShown_,editorOcrBusy_,editorOcrActive_,!editor_.notice.empty(),editorMultiLineSupported_};
+    editorLayoutMenu_,editorPunctuation_,editorEmojiOpen_,editorCompactExpanded_,editorToolsOpen_,
+    editorOcrShown_,editorOcrBusy_,editorOcrActive_,!editor_.notice.empty(),editorMultiLineSupported_,!editorVoiceId_.empty()};
   for(size_t i=0;i<sizeof(flags)/sizeof(flags[0]);++i)if(flags[i])key|=uint64_t(1)<<(8+i);
   return key;
 }
@@ -712,7 +864,7 @@ void App::editorRefresh() {
     if(text!=lv_label_get_text(editorPreeditLabel_))lv_label_set_text(editorPreeditLabel_,text.c_str());
   }
   // Composing pinyin does not change the text widget or its geometry.
-  const bool textChanged=editorText_&&editor_.text!=lv_textarea_get_text(editorText_);
+  const bool textChanged=editorText_&&emojiEditorText(editor_.text)!=lv_textarea_get_text(editorText_);
   if(textChanged||editor_.selected()||(editorText_&&lv_textarea_get_cursor_pos(editorText_)!=int(editor_.cursor)))
     editorSyncText(textChanged);
   if(editorLayout().compactFull&&(textChanged||editorFollowCursor_)) {editorCompactEnsureCaret();editorFollowCursor_=false;}
@@ -969,6 +1121,7 @@ void App::editorResult(const Json &m) {
   editorRefresh();
 }
 void App::editorFinish(bool confirmed) {
+  editorVoiceCancel();
   editorLeasePaused_=false;
   const bool transfer=confirmed&&editorFocusSwitch_&&editorInPlace();
   const int exitDistance=editorLayout().docked?editorLayout().height-editorLayout().panelTop:screen_.height;
@@ -983,7 +1136,7 @@ void App::editorFinish(bool confirmed) {
   if(confirmed&&!editor_.secret&&db_.settings().value("pinyin_learning",true))pinyin_.commit(editorLearning_,editor_.text);
   editorLearning_=editorExact_=Json::array();editorPinyinPending_=Json();
   if(!transfer)editorLocalActions_.clear();
-  editorLayoutHold_=false;editorLayoutMenu_=editorPunctuation_=editorToolsOpen_=false;
+  editorLayoutHold_=false;editorLayoutMenu_=editorPunctuation_=editorToolsOpen_=editorEmojiOpen_=false;
   if(transfer) {
     editorMagnify(false);editorCancelKeys();editorPointer_=editorTextTouch_=editorCursorDrag_=false;
     editorHandle_=editorHeld_=-1;editorRepeat_=0;editorInFlight_=editorDue_=0;
@@ -1109,6 +1262,59 @@ void App::officialEditAction(const std::string &action) {
   else return;
   editorSyncText(true);officialEditSync(base);
 }
+bool App::editorVoiceAvailable() const {
+  return voiceAvailable_ && editorChat_ && !editor_.secret && !editorSelectionOnly_;
+}
+void App::editorVoiceAction() {
+  if(!editorVoiceAvailable() || keyboard_ || !inputFocused_)return;
+  if(!editorVoiceId_.empty()) {
+    bridge_.send("voice.finish",{{"id",editorVoiceId_}});
+    return;
+  }
+  if(!editor_.preedit.empty()) {
+    editor_.notice="请先完成当前拼音输入";
+    editorBuild();
+    return;
+  }
+  editorEmojiOpen_=editorLayoutMenu_=editorClipboardOpen_=editorMenu_=false;
+  editorVoiceId_=uid("voice");editorVoiceState_="正在连接听写…";
+  editorVoiceRevision_=editorRevision_;editorVoiceAnchor_=editor_.anchor;
+  editorVoiceCursor_=editor_.cursor;editorVoiceAll_=editor_.all;
+  if(!bridge_.send("voice.start",{{"id",editorVoiceId_},{"editor",editor_.id}})) {
+    editorVoiceCancel();editor_.notice="无法连接系统听写，请重试";
+  }
+  editorBuild();
+}
+void App::editorVoiceCancel() {
+  if(editorVoiceId_.empty())return;
+  const auto id=std::move(editorVoiceId_);editorVoiceId_.clear();
+  editorVoiceState_.clear();editorVoicePreview_.clear();
+  bridge_.send("voice.cancel",{{"id",id}});
+}
+void App::editorVoiceResult(const Json &result) {
+  if(editorVoiceId_.empty()||result.value("id",std::string())!=editorVoiceId_||
+     result.value("editor",std::string())!=editor_.id||!editor_.active||keyboard_)return;
+  const auto state=result.value("state",std::string());
+  const auto text=result.value("text",std::string());
+  if(text.size()>32768)return;
+  if(state=="connecting"||state=="listening"||state=="stopping") {
+    editorVoiceState_=state=="connecting"?"正在连接听写…":state=="listening"?"正在听…":"正在完成听写…";
+    editorVoicePreview_=text;
+    if(editorVoiceLabel_) {
+      const auto title=emojiEditorText(text.empty()?editorVoiceState_:text);
+      if(title!=lv_label_get_text(editorVoiceLabel_))lv_label_set_text(editorVoiceLabel_,title.c_str());
+    }
+    return;
+  } else {
+    editorVoiceId_.clear();editorVoiceState_.clear();editorVoicePreview_.clear();
+    if(state=="done"&&editorVoiceRevision_==editorRevision_&&visible_&&inputFocused_&&hasChatText(text)) {
+      editor_.anchor=editorVoiceAnchor_;editor_.cursor=editorVoiceCursor_;editor_.all=editorVoiceAll_;
+      if(editor_.insert(text)){editor_.contentChanged();editorChanged();editorFollowCursor_=true;if(messageEdit_.empty())saveDraft();}
+    } else if(state=="empty")editor_.notice="未听清，请重试";
+    else if(state!="cancelled")editor_.notice="系统听写未完成，请重试";
+  }
+  editorBuild();
+}
 void App::editorAction(const std::string &a) {
   if ((editorChoosing_||editorSelectPending_)&&a!="cancel") {
     if(editorDeferred_.size()<4096)editorDeferred_.push_back(a);
@@ -1124,6 +1330,33 @@ void App::editorAction(const std::string &a) {
       else editor_.notice="选区过长，无法复制";
     }
     return;
+  }
+  if(a=="voice") {editorVoiceAction();return;}
+  if(a=="voice-cancel") {editorVoiceCancel();editorBuild();return;}
+  if(!editorVoiceId_.empty())editorVoiceCancel();
+  if(a=="emoji-open") {
+    if(editor_.secret||editorEnglishOnly_||emojiKeyboard().empty())return;
+    editorLayoutMenu_=editorPunctuation_=editorMenu_=editorExpanded_=false;
+    editorEmojiOpen_=true;editorEmojiGroup_=0;
+    editorBuild();return;
+  }
+  if(editorEmojiOpen_&&a.compare(0,5,"emoji")==0) {
+    if(a=="emoji-close")editorEmojiOpen_=false;
+    else if(a.compare(0,sizeof(emojiTabPrefix)-1,emojiTabPrefix)==0) {
+      const int group=a.back()-'0';
+      if(a.size()!=sizeof(emojiTabPrefix)||group<0||size_t(group)>=emojiKeyboard().size()||size_t(group)==editorEmojiGroup_)return;
+      editorEmojiGroup_=size_t(group);
+      if(editorEmojiGrid_)lv_obj_scroll_to_y(editorEmojiGrid_,0,LV_ANIM_OFF);
+    }
+    else if(a.compare(0,13,"emoji-insert:")==0) {
+      const auto value=a.substr(13);
+      const auto &items=emojiKeyboard().at(editorEmojiGroup_).items;
+      if(std::find(items.begin(),items.end(),value)!=items.end()&&editor_.commit(value)) {
+        editor_.contentChanged();editorChanged();editorFollowCursor_=true;
+      }
+      editorRefresh();return;
+    }
+    editorBuild();return;
   }
   if(a=="layout-close") {editorLayoutMenu_=editorPunctuation_=false;editorBuild();return;}
   if(a=="layout-menu") {editorLayoutMenu_=true;editorBuild();return;}
@@ -1406,7 +1639,7 @@ void App::editorSyncText(bool text) {
   if(editorInlineChat_&&editorInPlace())editorViewport();
   const int scroll=lv_obj_get_scroll_y(editorText_);
   const int scrollX=lv_obj_get_scroll_x(editorText_);
-  if(text&&editor_.text!=lv_textarea_get_text(editorText_))lv_textarea_set_text(editorText_,editor_.text.c_str());
+  if(text&&emojiEditorText(editor_.text)!=lv_textarea_get_text(editorText_))lv_textarea_set_text(editorText_,emojiEditorText(editor_.text).c_str());
   if(text||lv_textarea_get_cursor_pos(editorText_)!=editor_.cursor)lv_textarea_set_cursor_pos(editorText_,editor_.cursor);
   auto label=lv_textarea_get_label(editorText_);auto r=editor_.range();
   lv_label_set_text_selection_start(label,editor_.selected()?r.first:LV_LABEL_TEXT_SELECTION_OFF);
@@ -1642,7 +1875,7 @@ bool App::editorKeyTouch(const Json &m) {
   const auto &points=m["points"];
   const auto &geometry=editorLayout();
   if(editorContacts_.empty()&&(editorPointer_||points.empty()||editorExpanded_||editorClipboardOpen_||
-      editorMenu_||editorLayoutMenu_||editorPunctuation_||editorToolsOpen_||editorReaderTouch_))return false;
+      editorMenu_||editorLayoutMenu_||editorPunctuation_||editorToolsOpen_||editorEmojiOpen_||!editorVoiceId_.empty()||editorReaderTouch_))return false;
   if(m.value("cancelled",false)||points.size()>2) {
     if(editorContacts_.empty())return false;
     editorCancelKeys();editorTouch(m.value("x",0),m.value("y",0),false,true);
@@ -1714,12 +1947,17 @@ void App::editorTouch(int x,int y,bool pressed,bool cancelled) {
     const bool popupHit=editorSelectionMenu_&&!lv_obj_is_hidden(editorSelectionMenu_)&&
       x>=selection.x1&&x<=selection.x2&&y>=selection.y1&&y<=selection.y2;
     if(!popupHit&&editorMenu_){editorMenu_=false;editorSyncSelectionMenu();}
-    bool overlay=editorClipboardOpen_||(editorExpanded_&&(!layout.portrait||layout.candidateCover().contains(x,y)))||editorLayoutMenu_||editorPunctuation_||editorToolsOpen_||popupHit;
+    const bool emojiHit=editorEmojiOpen_&&layout.emojiPanel().contains(x,y);
+    const bool overlay=!editorVoiceId_.empty()||editorClipboardOpen_||
+      (editorExpanded_&&(!layout.portrait||layout.candidateCover().contains(x,y)))||
+      editorLayoutMenu_||editorPunctuation_||editorToolsOpen_||popupHit;
     // A flipped start handle can extend its enlarged hit target over an edge
     // toolbar button. Invisible padding yields to actions; the visible blue
     // grip must remain draggable when it extends over that toolbar.
     bool controlHit=false;
     for(const auto &entry:editorLocalActions_)if(!lv_obj_is_hidden(entry.second)) {
+      // The panel already covers visible emoji cells. Offscreen cells must not block the editor.
+      if(editorEmojiGrid_&&lv_obj_get_parent(entry.second)==editorEmojiGrid_)continue;
       lv_area_t bounds;lv_obj_get_coords(entry.second,&bounds);
       if(x>=bounds.x1&&x<=bounds.x2&&y>=bounds.y1&&y<=bounds.y2){controlHit=true;break;}
     }
@@ -1727,7 +1965,7 @@ void App::editorTouch(int x,int y,bool pressed,bool cancelled) {
       auto r=editor_.range();int distance=100000;
       for(int i=0;i<2;++i) {
         if(!editorHandles_[i]||lv_obj_is_hidden(editorHandles_[i]))continue;
-        if(controlHit&&!selectionHandleInkContains(editorHandles_[i],x,y))continue;
+        if((controlHit||emojiHit)&&!selectionHandleInkContains(editorHandles_[i],x,y))continue;
         lv_area_t a;lv_obj_get_coords(editorHandles_[i],&a);const auto grip=selectionHandleGrip(editorHandles_[i]);int dx=x-grip.x,dy=y-grip.y;
         if(selectionHandleContains(editorHandles_[i],x,y)&&(dx*dx+dy*dy<distance||(dx*dx+dy*dy==distance&&i&&dx>=0))) {distance=dx*dx+dy*dy;editorHandle_=i;}
       }
@@ -1737,7 +1975,7 @@ void App::editorTouch(int x,int y,bool pressed,bool cancelled) {
         editorHandleOffsetY_=y-int(point.y)+editorDesign().controls.caretOffset+editorTextFont()->line_height/2;
       }
     }
-    editorTextTouch_=editorHandle_>=0||(!overlay&&!controlHit&&editorTextArea().contains(x,y));
+    editorTextTouch_=editorHandle_>=0||(!overlay&&!emojiHit&&!controlHit&&editorTextArea().contains(x,y));
     if(editorTextTouch_) {
       if(!editor_.preedit.empty()&&editor_.raw()) {editorChanged();editorSyncText(true);}
       // Manual reading/selection owns the viewport until text input resumes.
@@ -1748,7 +1986,7 @@ void App::editorTouch(int x,int y,bool pressed,bool cancelled) {
       editorTextGesture_.begin(nativeX,nativeY,ticks(),!editorSelectionOnly_,editorHandle_>=0,uiMetrics_.gestures().drag);
       editorTextScroll_=lv_obj_get_scroll_y(editorText_);input_.cancel();return;
     }
-    if(!popupHit&&!editorLayoutMenu_&&!editorPunctuation_&&!editorToolsOpen_&&!(editorClipboardOpen_&&(layout.portrait||layout.compactFull)))for(size_t i=0;i<editorKeys_.size();++i) {
+    if(!popupHit&&editorVoiceId_.empty()&&!editorEmojiOpen_&&!editorLayoutMenu_&&!editorPunctuation_&&!editorToolsOpen_&&!(editorClipboardOpen_&&(layout.portrait||layout.compactFull)))for(size_t i=0;i<editorKeys_.size();++i) {
       const auto &k=editorKeys_[i];
       if(lv_obj_is_hidden(k.object))continue;
       if(k.hit.contains(x,y)) {
@@ -1794,7 +2032,13 @@ void App::editorTouch(int x,int y,bool pressed,bool cancelled) {
     return;
   }
   if(std::abs(x-editorStartX_)>editorMetrics().gestures().key||std::abs(y-editorStartY_)>editorMetrics().gestures().key)editorSlid_=true;
-  if(!pressed){editorPointer_=false;if(editorSlid_){input_.cancel();return;}}
+  if(!pressed) {
+    editorPointer_=false;
+    // Finish a grid drag through LVGL so it can coast without inserting an emoji.
+    if(editorSlid_&&!(editorEmojiGrid_&&input_.scrolling(editorEmojiGrid_))) {
+      input_.cancel();return;
+    }
+  }
   input_.touch(nativeX,nativeY,pressed);
 }
 void App::editorWordPreview() {
@@ -1804,6 +2048,7 @@ void App::editorWordPreview() {
   editorWordPreview_=true;editorMenu_=false;editorSyncText();
 }
 void App::editorInterrupt(bool releaseOcr) {
+  if(releaseOcr)editorVoiceCancel();
   editorDefaultOfficial_.clear();
   const bool restoreSelection=editorTextGesture_.active();
   if(restoreSelection){editor_.cursor=editorTextSavedCursor_;editor_.anchor=editorTextSavedAnchor_;editor_.all=editorTextSavedAll_;}
@@ -1825,7 +2070,7 @@ void App::editorInterrupt(bool releaseOcr) {
   editorLeasePaused_=false;
   editorPolicy(false);editorOcrStop();
   editorInFlight_=editorDue_=0;editorSelectPending_=editorSelectPending_||editorChoosing_;editorChoosing_=false;editorRefreshPending_=false;++editorRevision_;
-  editor_.globeChain=false;editorLayoutMenu_=editorPunctuation_=false;editorPinyinPending_=Json();
+  editor_.globeChain=false;editorLayoutMenu_=editorPunctuation_=editorEmojiOpen_=false;editorPinyinPending_=Json();
 }
 void App::editorTick() {
   if(keyboardTiming_.animation&&!keyboardTiming_.firstFrame&&editorRoot_&&
@@ -1930,7 +2175,16 @@ Json App::editorDiagnostic() const {
     keys.push_back(std::move(item));
   }
   Json actions=Json::object();
-  for(const auto &entry:editorLocalActions_)if(!lv_obj_is_hidden(entry.second)){lv_area_t a;lv_obj_get_coords(entry.second,&a);actions[entry.first]={a.x1,a.y1,a.x2,a.y2};}
+  lv_area_t emojiGridBounds{};
+  if(editorEmojiGrid_)lv_obj_get_coords(editorEmojiGrid_,&emojiGridBounds);
+  for(const auto &entry:editorLocalActions_)if(!lv_obj_is_hidden(entry.second)) {
+    lv_area_t a;lv_obj_get_coords(entry.second,&a);
+    if(editorEmojiGrid_&&lv_obj_get_parent(entry.second)==editorEmojiGrid_) {
+      a.y1=std::max(a.y1,emojiGridBounds.y1);a.y2=std::min(a.y2,emojiGridBounds.y2);
+      if(a.y1>a.y2)continue;
+    }
+    actions[entry.first]={a.x1,a.y1,a.x2,a.y2};
+  }
   if(editorSelectionMenu_&&!lv_obj_is_hidden(editorSelectionMenu_))
     for(const auto &entry:editorSelectionActions_){lv_area_t a;lv_obj_get_coords(entry.second,&a);actions[entry.first]={a.x1,a.y1,a.x2,a.y2};}
   if(editor_.active&&!editorSelectionOnly_)for(const auto &a:layout.actions(editorInlineChat_,!editorMultiLineSupported_)) {
@@ -1981,7 +2235,7 @@ Json App::editorDiagnostic() const {
     {"official_action",{{"pending",!officialActionId_.empty()},{"uncommitted",officialKeyEventAt_>officialTextEventAt_},{"key_time",officialKeyEventAt_},{"text_time",officialTextEventAt_}}},{"official_preference",{{"saved",preferOfficialKeyboard_},{"pending",!officialPreferenceRequest_.empty()&&officialPreferenceKey_=="prefer_official_keyboard"},{"error",officialPreferenceError_}}},{"official_shortcut",{{"saved",officialShortcut_},{"pending",!officialPreferenceRequest_.empty()&&officialPreferenceKey_=="quick_official_keyboard"},{"error",officialShortcutError_}}},{"text_visible",editorText_&&!lv_obj_is_hidden(editorText_)},{"compact_full",layout.compactFull},{"compact_expanded",editorCompactExpanded_},{"tools_open",editorToolsOpen_},{"compact_composition",editorCompactComposition()},{"keyboard_session",editorKeyboardId_},{"build_count",editorBuildCount_},{"refresh_count",editorRefreshCount_},{"deferred_keys",editorDeferred_.size()},{"select_pending",editorSelectPending_},{"shared_candidate_row",editorCandidateRow()},{"candidate_y",layout.candidateY},{"function_y",layout.actionsY},{"targets",targets},{"target_bounds",anchor},{"text_in_target",editorTarget_&&editorText_&&lv_obj_get_parent(editorText_)==editorTarget_},{"magnifier",editorMagnifier_!=nullptr},{"magnifier_bounds",magnifierBounds},{"magnifier_caret",magnifierCaret},{"selection_popup",selectionPopup},{"selection_bounds",editorSelectionBounds_.width>0?
     Json::array({editorSelectionBounds_.x,editorSelectionBounds_.y,editorSelectionBounds_.x+editorSelectionBounds_.width-1,editorSelectionBounds_.y+editorSelectionBounds_.height-1}):Json::array()},{"cursor_drag",editorCursorDrag_},{"selection_handles",handles},{"caret",{caret.x,caret.y}},{"text_scroll",editorText_?lv_obj_get_scroll_y(editorText_):0},{"controls",controls},{"actions",actions},{"in_place",editor_.active&&editorInPlace()&&editorTarget_!=nullptr},{"input_anchor",editorTargetKey_},{"docked",layout.docked},{"dismiss_offset",editorDismissOffset_},{"dismiss_threshold",editorDismissThreshold_},{"dismissing",editorDismissing_},{"dismiss_returning",editorDismissReturnAt_!=0},{"inline_chat",editorInlineChat_},{"panel_top",layout.panelTop},{"selection_only",editorSelectionOnly_},{"active",editor_.active},{"official",keyboard_},{"session",editor_.id},{"mode",editor_.mode},
     {"layout",editor_.layout==0?"zh26":editor_.layout==1?"en26":"zh9"},{"preferred_layout",editor_.preferredChinese==2?"zh9":"zh26"},
-    {"layout_menu",editorLayoutMenu_},{"layout_popup",layoutPopup},{"layout_hold",editorLayoutHold_},{"expanded",editorExpanded_},{"punctuation_menu",editorPunctuation_},{"exact_count",editorExact_.size()},
+    {"emoji_panel",editorEmojiOpen_},{"voice_state",editorVoiceState_},{"layout_menu",editorLayoutMenu_},{"layout_popup",layoutPopup},{"layout_hold",editorLayoutHold_},{"expanded",editorExpanded_},{"punctuation_menu",editorPunctuation_},{"exact_count",editorExact_.size()},
     {"parked_count",int(!editor_.parked[0].raw.empty())+int(!editor_.parked[1].raw.empty())},
     {"pending",editorInFlight_!=0||editorDue_!=0},{"chinese",editor_.chinese},{"shift",editor_.shift},{"multiline",editor_.multiline},{"secret",editor_.secret},
     {"length",editLength(editor_.text)},{"painted_length",editorText_?editLength(lv_textarea_get_text(editorText_)):0},{"cursor",editor_.cursor},{"caret_upstream",editorUpstream_==editor_.cursor},

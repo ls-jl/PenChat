@@ -206,6 +206,7 @@ bool Overlay::pickResources()
     decltype(&drmModeFreePlane) freePlane = DRM_SYM(drmModeFreePlane);
     if (!getRes || !freeRes || !getConn || !freeConn || !getEnc || !freeEnc ||
         !getCrtc || !freeCrtc || !getPlanes || !freePlanes || !getPlane || !freePlane) {
+        info_.stage="drm_symbols_missing";
         error_ = "libdrm symbols missing";
         return false;
     }
@@ -227,6 +228,7 @@ bool Overlay::pickResources()
     }
     if (!conn) {
         freeRes(res);
+        info_.stage="connector_unavailable";
         error_ = "no connected drm connector";
         return false;
     }
@@ -254,6 +256,7 @@ bool Overlay::pickResources()
     const uint32_t crtcMask = 1u << crtcIndex;
     drmModePlaneRes* planes = getPlanes(fd_);
     if (!planes) {
+        info_.queryError=errno;info_.stage="planes_unavailable";
         freeRes(res);
         error_ = "no drm planes";
         return false;

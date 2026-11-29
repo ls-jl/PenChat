@@ -56,7 +56,7 @@ def run(width,height,scene,percent=100):
             r=next(r for r in ro(app)['regions'] if r['key']=='a')
             visible=[p for p in r['parts'] if p[1]>=0 and p[3]>p[1] and p[3]<app.diag()['reader_height']-8]
             b=visible[len(visible)//2] if scene=='full' else visible[0]
-            app.long_press(b[0]+14,b[1]+14,.66);assert ro(app)['menu'],ro(app)
+            app.long_press(b[0]+14,b[1]+14,.74);assert ro(app)['menu'],ro(app)
             if scene=='full':
                 m=ro(app)['menu_bounds'];app.tap(m[0]+45,m[1]+25)
             s=ro(app);kind=check(s['selection_bounds'],s['menu_bounds'],width,height,shapes=s['handle_shapes'])

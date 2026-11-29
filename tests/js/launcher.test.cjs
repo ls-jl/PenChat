@@ -30,6 +30,64 @@ function powerFixture(awake=true) {
   f.native.systemOverlay=()=>({supported:true,visible:f.native.panelVisible,power:{...f.native.power}})
   return f
 }
+test('CVI failure before child creation preserves launcher phase on automatic report and retry', async () => {
+  const { page, native, emergency } = fixture()
+  const reports = []
+  emergency.report = report => reports.push({...report})
+  native.status = () => ({alive:false,startup_failure:'display_firmware'})
+  native.start = async () => { throw new Error('CVI Falcon rejected the firmware') }
+  await page.boot()
+  page.retryRescueReport()
+  const report = {code:'startup',startup_stage:'runtime_loaded',startup_failure:'display_firmware'}
+  assert.deepEqual(reports,[report,{...report,retry:true}])
+  page.dispose()
+})
+test('RK field report waits for the current generation first frame and touch in either order', async()=>{
+  for(const [first,second] of [['ready','touch.opened'],['touch.opened','ready']]) {
+    const f=fixture();const reports=[]
+    f.emergency.bootstrap=()=>({compatible:true,platform:'rk3562',rockchip_candidate:true})
+    f.emergency.report=report=>reports.push({...report})
+    await f.page.boot()
+    const current=f.page._generation
+    f.native.poll=()=>[{type:first,generation:current},{type:second,generation:current-1}]
+    f.page.poll()
+    assert.deepEqual(reports,[])
+    f.native.poll=()=>[{type:second,generation:current},{type:first,generation:current}]
+    f.page.poll();f.page.poll()
+    assert.deepEqual(reports,[{code:'candidate_ready',startup_stage:'first_frame_presented'}])
+    f.page.dispose()
+  }
+})
+test('conflicting hardware identities stop before runtime loading', async()=>{
+  const f=fixture();const reports=[]
+  f.emergency.bootstrap=()=>({compatible:false,failure:'unsupported_hardware',device_tree:{family:'ambiguous'}})
+  f.emergency.loadRuntime=()=>{assert.fail('must not load runtime')}
+  f.emergency.report=report=>reports.push({...report})
+  await f.page.boot()
+  assert.match(f.page.errorText,/硬件身份存在冲突/)
+  assert.equal(reports[0].startup_failure,'hardware_identity')
+  assert(!f.calls.some(c=>c[0]==='start'))
+  f.page.dispose()
+})
+test('first-frame timeout and native touch open error retain distinct stages', async () => {
+  for (const injected of ['timeout','touch_open']) {
+    const { page, native, emergency } = fixture()
+    await page.boot()
+    const reports = []
+    emergency.report = report => reports.push({...report})
+    native.poll = () => [{type:'startup',stage:'frame',startup_stage:'interface_initialized'}]
+    page.poll()
+    if (injected === 'timeout') page.fail('原生页面启动超时，请重试')
+    else {
+      native.poll = () => [{type:'fatal',error:'touch failed',startup_stage:'first_frame_presented',startup_failure:'touch_open'}]
+      page.poll()
+    }
+    assert.equal(reports.length,1)
+    assert.equal(reports[0].startup_failure,injected==='timeout'?'first_frame_timeout':'touch_open')
+    assert.equal(reports[0].startup_stage,injected==='timeout'?'interface_initialized':'first_frame_presented')
+    page.dispose()
+  }
+})
 test('screen-off retains page/runtime and blocks input without panel or focus notifications', async()=>{
   const f=powerFixture(false);await f.page.boot()
   f.native.poll=()=>[{type:'ready',generation:f.page._generation}];f.page.poll()
@@ -690,7 +748,7 @@ test('official viewport keeps full Falcon geometry while validating native keybo
  f.page.openKeyboard({requestId:'reclip',text:'again',field});assert.equal(f.page.pageStyle.height,'1210px')
  poll(550);assert.equal(f.page.pageStyle.height,'1210px')
  const template=fs.readFileSync('src/launcher/LauncherPage.vue','utf8').split('<script>')[0]
- assert(template.includes('<hole v-if="!errorText && !rescueOpen" class="native-hole" :style="officialInline ? officialHoleStyle : nativeAreaStyle">'))
+ assert(template.includes('<hole v-if="!rescueEnv.y08_candidate && !errorText && !rescueOpen" class="native-hole" :style="officialInline ? officialHoleStyle : nativeAreaStyle">'))
  f.page.dispose()
 })
 
@@ -1259,4 +1317,23 @@ test('background restoration resumes polling and a failed apply returns its fail
  assert.equal(f.page._returnBackupResult.message,'备份校验失败')
  f.native.poll=()=>[{type:'ready',generation:f.page._generation}];f.page.poll()
  assert.equal(f.calls.filter(c=>c[0]==='send'&&c[1].type==='backup.return').length,1);f.page.dispose()
+})
+
+
+test('Y08 hands the actual component to the bridge and revokes the page lease on hide', async () => {
+  const {page,context,native}=fixture()
+  await page.boot()
+  context.setTimeout=callback=>callback()
+  page._generation=41
+  const element={getSurface:()=>{throw Error('raw handle should never be requested')}}
+  page.$refs={fieldSurface:element};page.rescueEnv={y08_candidate:true}
+  native.bindY08Surface=(view,generation,pattern)=>{
+    assert.equal(view,element);assert.equal(generation,41);assert.equal(pattern,true)
+    return 'bound'
+  }
+  let released=0
+  native.releaseY08Surface=generation=>{assert.equal(generation,41);++released}
+  assert.equal(await page.bindFieldSurface(41),'pattern_submitted')
+  page.hidePage();assert.equal(released,1)
+  assert.equal(await page.bindFieldSurface(42),'detached')
 })

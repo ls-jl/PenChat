@@ -1,3 +1,4 @@
+#include "chat_memory.hpp"
 #include "database.hpp"
 #include "api_config.hpp"
 #include "anthropic_config.hpp"
@@ -230,6 +231,14 @@ void Database::setting(const std::string &key, const Json &value) {
   execute("INSERT OR REPLACE INTO app_settings(key,value_json,updated_at) "
           "VALUES(?,?,?)",
           {key, value.dump(), nowMs()});
+}
+void Database::changeChatMemory(const std::string &operation,const std::string &id,const std::string &text) {
+  perform([=]{
+    auto entries=chatMemoryEntries(settings());
+    changeMemory(entries,operation,id,text,true);
+    setting(ChatMemoryKey,entries);
+    return Json();
+  });
 }
 void Database::queueSetting(const std::string &key, const Json &value, const std::string &request) {
   {
@@ -697,6 +706,28 @@ void Database::updateMessage(const std::string &id, const std::string &t,
     if (!rows.empty()) {
         auto merged = objectField(rows[0], "metadata_json");
         if(metadata.is_object())merged.update(metadata);
+        merged.erase("_memory_change");
+        merged.erase("memory_saved");
+        if(status=="complete"&&rows[0]["role"]=="assistant"&&metadata.contains("_memory_change")) {
+          bool updated=false;
+          Json nextMemory;
+          try {
+            const auto memoryConfig=query("SELECT key,value_json FROM app_settings WHERE key IN (?,?)",
+              {ChatMemoryEnabledKey,ChatMemoryKey});
+            Json config=Json::object();
+            for(const auto &row:memoryConfig)config[row.at("key").get<std::string>()]=
+              Json::parse(row.at("value_json").get<std::string>());
+            if(chatMemoryEnabled(config)&&
+               !sessionPreferences(rows[0]["session_id"].get<std::string>()).value("memory_paused",false)) {
+              auto current=chatMemoryEntries(config);
+              const auto &change=metadata.at("_memory_change");
+              updated=mergeMemoryChanges(current,change.at("baseline"),change.at("updated"));
+              if(updated)nextMemory=std::move(current);
+            }
+          } catch(const std::exception &) {updated=false;}
+          if(updated)setting(ChatMemoryKey,nextMemory);
+          merged["memory_saved"]=updated?"saved":"conflict";
+        }
         const auto prior = objectField(rows[0], "metadata_json").value("tool_compaction", Json::object());
         if (!prior.empty()) {
           const auto next = merged.value("tool_compaction", Json::object());
@@ -710,17 +741,19 @@ void Database::updateMessage(const std::string &id, const std::string &t,
           recordActivity(rows[0]["session_id"],completed);
         }
         if (merged.contains("web_images") && merged["web_images"].is_array()) {
-          if (merged["web_images"].size() > 4)
+          if (merged["web_images"].size() > 8)
             throw std::runtime_error("Too many web images");
           for (auto &image : merged["web_images"]) {
             const auto ref = image.value("ref", std::string()),
                        path = image.value("path", std::string());
             const auto name = path.substr(path.find_last_of('/') + 1);
+            const auto kind=image.value("kind",std::string());
+            const auto maxBytes=kind=="generated"?4*1024*1024:2*1024*1024;
             struct stat info{};
             char root[PATH_MAX], real[PATH_MAX];
             if (ref.empty() || name.compare(0, 4, "web-") || name.size() != 72 ||
                 lstat(path.c_str(), &info) || !S_ISREG(info.st_mode) || S_ISLNK(info.st_mode) ||
-                info.st_size > 2 * 1024 * 1024 || !realpath(assetDirectory_.c_str(), root) ||
+                info.st_size > maxBytes || !realpath(assetDirectory_.c_str(), root) ||
                 !realpath(path.c_str(), real) || std::string(real) != join(root, name))
               throw std::runtime_error("Invalid web image asset");
             auto found = query("SELECT a.id FROM message_parts p JOIN message_assets a ON "

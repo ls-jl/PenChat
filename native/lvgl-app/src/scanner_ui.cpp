@@ -50,7 +50,7 @@ void App::syncScanner() {
   }
   bool eligible = bridge_.generation() > 0 && visible_ && inputFocused_ && !keyboard_ &&
                   !editor_.active && !imageStoreBusy_ && !contextBusy_ && !replyBusy_ && !editorOcrActive_ && editorOcrStopId_.empty() &&
-                  !navigationOpen_ && !modal_ && !attachments_ && !pulling_ &&
+                  !navigationOpen_ && !modal_ && !attachments_ && !pulling_ && !camera_.busy() &&
                   (view_ == "chat" || active);
   const bool ocrKeys=scanner_.nativeOcrKeys()&&editor_.active&&visible_&&inputFocused_&&!keyboard_;
   // A local image overlay does not need the system camera. Keep the current

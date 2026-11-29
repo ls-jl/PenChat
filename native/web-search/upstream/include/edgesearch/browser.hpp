@@ -105,6 +105,7 @@ public:
     Response search(const std::string& query);
     Response search(const std::string& query, bool full, long timeout_ms = 0, std::size_t per_engine = 0);
     Page open(const std::string& url, long timeout_ms = 0);
+    Page open_https_image(const std::string& url, long timeout_ms = 0);
     Page click(std::uint64_t page_id, std::size_t link_id, long timeout_ms = 0);
     const Page& page(std::uint64_t page_id = 0) const;
     PageText read(std::uint64_t page_id = 0, std::size_t start_line = 1,
@@ -117,7 +118,7 @@ public:
     Page back();
     void clear_session();
 private:
-    Page open_impl(const std::string& url, long timeout_ms, const std::string& image_source, bool image_request = false);
+    Page open_impl(const std::string& url, long timeout_ms, const std::string& image_source, bool image_request = false, bool https_only = false);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

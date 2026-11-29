@@ -14,7 +14,7 @@
 #include <unistd.h>
 namespace penchat {
 namespace {
-constexpr size_t ResponseLimit = 32 * 1024 * 1024, TailLimit = 64 * 1024;
+constexpr size_t TailLimit = 64 * 1024;
 constexpr size_t ActiveLimit = 4, QueueLimit = 8, PoolLimit = 8, SocketLimit = 8;
 class HttpService {
   struct Pool;
@@ -104,7 +104,7 @@ class HttpService {
     auto &j = *static_cast<Job *>(data); const auto n = a * b;
     if (cancelled(j)) return 0;
     try {
-      if (j.bytes + n > ResponseLimit) throw std::runtime_error("Response size limit exceeded");
+      if (n > j.options.responseBytes - j.bytes) throw std::runtime_error("Response size limit exceeded");
       j.bytes += n;
       if (j.chunks && j.result.status >= 200 && j.result.status < 300) {
         size_t used = 0;

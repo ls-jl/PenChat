@@ -157,14 +157,15 @@ Json fetchModelList(const Json &model, std::atomic<bool> &cancel) {
 HttpResult apiRequest(const Json &model, const std::string &resource,
                       const std::string &method, const std::string &body,
                       std::atomic<bool> &cancel, std::function<void(const char *, size_t)> chunks,
-                      std::function<bool()> complete) {
-  auto headers = apiHeaders(model);
+                      std::function<bool()> complete, const Json &requestHeaders, size_t responseLimit) {
+  auto headers = requestHeaders.is_null() ? apiHeaders(model) : requestHeaders;
   const auto headerProfile = headers.dump();
   bool hasAccept = false;
   for (auto it = headers.begin(); it != headers.end(); ++it)
     if (lower(it.key()) == "accept") hasAccept = true;
   if (chunks && !hasAccept) headers["Accept"] = "text/event-stream, application/json";
   auto connection = apiOptions(model);
+  if(responseLimit)connection.responseBytes=std::min(connection.responseBytes,responseLimit);
   if (model.contains("tool_remaining_ms"))
     connection.timeout = int(std::max<int64_t>(
         1, std::min<int64_t>(connection.timeout,
@@ -272,12 +273,12 @@ Json requestBody(const Json &m, Json input, bool streaming) {
   return body;
 }
 void streamChat(const Json &model, Json input, std::atomic<bool> &cancel, Events &events,
-                int generation, std::function<Json(const Json &)> compact) {
+                int generation, std::function<Json(const Json &)> compact, ChatToolServices services) {
   Json requestModel = model;
   requestModel["system_prompt"] = chatInstructions(
       model.value("system_prompt", std::string()), model.value("web_enabled", false));
-  if (requestModel.value("web_enabled", false))
-    streamToolChat(requestModel, std::move(input), cancel, events, generation, std::move(compact));
+  if (chatToolsEnabled(requestModel))
+    streamToolChat(requestModel, std::move(input), cancel, events, generation, std::move(compact), std::move(services));
   else
     streamModelRound(requestModel, std::move(input), cancel, events, generation);
 }

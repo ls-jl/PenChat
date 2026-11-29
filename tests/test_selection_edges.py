@@ -23,7 +23,7 @@ def run(width,height):
         app=ui.Native(BINARY,folder,official_adapter=False,screen={'width':width,'height':height,'direction':0})
         try:
             r=next(r for r in ro(app)['regions'] if r['key']=='a');p=r['parts'][0]
-            app.long_press(p[0]+14,p[1]+12,.66);s=ro(app)
+            app.long_press(p[0]+14,p[1]+12,.74);s=ro(app)
             sizes=[(g[2]-g[0],g[3]-g[1]) for g in s['handle_shapes']]
             assert sizes[0]==sizes[1] and sizes[0][0]>=18,s
             if height>width:assert s['handle_shapes'][0][0]<0,s

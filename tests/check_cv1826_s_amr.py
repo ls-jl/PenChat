@@ -8,6 +8,7 @@ import sys
 import zipfile
 from runtime_policy import check_native_payload
 from rescue_payload import check_rescue
+from emoji_payload import check_emoji
 
 ROOT = Path(__file__).resolve().parents[1]
 ui_only = '--ui-only' in sys.argv[2:]
@@ -17,6 +18,7 @@ for relative, digest in compositor_lock['adapters'].items():
     assert hashlib.sha256((ROOT / relative).read_bytes()).hexdigest() == digest, relative
 
 with zipfile.ZipFile(sys.argv[1]) as archive:
+    check_emoji(archive)
     names = archive.namelist()
     assert len(names) == len(set(names))
     assert not any(n.lower().endswith(('.sh','.bash','.zsh')) for n in names), 'Shell script in runtime package'
@@ -44,7 +46,13 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
             assert struct.unpack_from('<I', data, 36)[0] & 0x400, 'Not hard-float: ' + n
             check_native_payload(data,n)
             count += 1
-    assert count == (7 if ui_only else 11), ('Unexpected native payload count', count)
+    descriptor=json.loads(archive.read('assets/rescue/payload.json'))
+    helper='assets/rescue/penchat-field-upload'
+    assert (helper in names)==descriptor.get('independent_reporter',False)
+    if helper in names:
+        assert descriptor['extended_startup_diagnostics'] and descriptor['test_run']
+        assert hashlib.sha256(archive.read(helper)).hexdigest()==descriptor['reporter_sha256']
+    assert count == (7 if ui_only else 11) + int(helper in names), ('Unexpected native payload count', count)
     if not ui_only:
         model = archive.read('assets/scanner/pintu_rgb32_int8.cvimodel')
         lock = json.loads((ROOT / 'native/scanner/cvi-dependencies.lock.json').read_text())

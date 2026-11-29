@@ -1,5 +1,11 @@
-#include "../platform/identity.hpp"
-#include "Rescue.hpp"
+#include "../platform/device_tree.hpp"
+#include "FieldUpload.hpp"
+#include "FieldEvent.hpp"
+#include "PanelObservation.hpp"
+#include "../platform/y08_display.hpp"
+#include <sys/file.h>
+#include <sys/wait.h>
+#include <spawn.h>
 #include "update.hpp"
 #include "layout.hpp"
 #include <curl/curl.h>
@@ -10,11 +16,15 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <link.h>
 #include <set>
+#include <sstream>
 #include <sqlite3.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/utsname.h>
 #include <unistd.h>
+extern char **environ;
 namespace penchat { namespace rescue {
 namespace {
 void fail(const char *message){throw std::runtime_error(message);}
@@ -62,6 +72,130 @@ bool leaf(const std::string &s) {
   return !s.empty()&&s!="."&&s!=".."&&s.size()<240&&s.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")==std::string::npos;
 }
 bool hash(const std::string &s){return s.size()==64&&s.find_first_not_of("0123456789abcdef")==std::string::npos;}
+bool extendedFieldBuild(const Json &payload) {
+  if(!payload.is_object() || payload.value("extended_startup_diagnostics",Json())!=true)
+    return false;
+  const auto test=payload.value("test_run",Json());
+  return test.is_string() && test.get_ref<const std::string &>().size()==36 &&
+    test.get_ref<const std::string &>().find_first_not_of("0123456789abcdef-")==std::string::npos;
+}
+bool rockchipFieldCandidate(const Json &env) {
+  return env.value("compatible",Json())==true && env.value("platform",Json())=="rk3562" &&
+    env.value("hardware_family",Json())=="rockchip" && env.value("host_abi",Json())=="aarch64" &&
+    extendedFieldBuild(env.value("payload",Json()));
+}
+Json startupDetails(const Json &failure) {
+  static const std::set<std::string> stages{
+    "runtime_loaded", "child_started", "screen_configured", "firmware_verified", "display_initialized",
+    "data_initialized", "interface_initialized", "first_frame_presented", "surface_attached"};
+  static const std::set<std::string> categories{
+    "runtime_load", "hardware_identity", "screen_configuration", "display_firmware",
+    "compositor_init", "native_elf", "child_start", "display_init", "data_init",
+    "interface_init", "first_frame", "first_frame_timeout", "startup_timeout",
+    "early_exit", "touch_open", "runtime", "display_source_layout", "surface_attach"};
+  Json details = Json::object();
+  for (const auto &field : {std::make_pair("startup_stage", &stages),
+                            std::make_pair("startup_failure", &categories)}) {
+    const auto value = failure.value(field.first, Json());
+    if (value.is_string() && field.second->count(value.get<std::string>()))
+      details[field.first] = value;
+  }
+  static const std::set<std::string> observations{"element_missing","getter_missing","handle_unavailable","handle_available","getter_failed","detached","surface_not_attached","pattern_submitted","pattern_failed","surface_abi","pending","stale"};
+  const auto pid=failure.value("exit_pid",Json());
+  if(pid.is_number_integer()&&pid>0&&pid<=4194304)details["exit_pid"]=pid;
+  const auto observed=failure.value("surface_observation",Json());
+  if(observed.is_string()&&observations.count(observed.get<std::string>()))details["surface_observation"]=observed;
+  return details;
+}
+std::string runtimeLoadStep(const Json &failure) {
+  static const std::set<std::string> steps{"package_metadata", "runtime_integrity",
+    "runtime_elf", "runtime_dependencies", "runtime_factory"};
+  const auto value = failure.value("runtime_load_step", Json());
+  return value.is_string() && steps.count(value.get<std::string>()) ? value.get<std::string>() : std::string();
+}
+Json extendedStartup(const std::string &data, const Json &failure, bool beforeChild) {
+  Json info = {{"format",1},{"native_startup",Json::array()}};
+  struct utsname system{};
+  if (uname(&system)==0) {
+    for (const auto &value : {std::make_pair("kernel_release",std::string(system.release)),
+                              std::make_pair("machine",std::string(system.machine))})
+      if (value.second.size()<=64 && value.second.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+-")==std::string::npos)
+        info[value.first]=value.second;
+  }
+  const auto step = runtimeLoadStep(failure);
+  if (!step.empty()) info["runtime_load_step"] = step;
+  const auto config = readJson("/etc/miniapp/resources/cfg.json");
+  const auto screen = config.is_object() ? config.value("screen",Json()) : Json();
+  if (screen.is_object()) {
+    for (const auto *key : {"width","height","direction","xoffset","yoffset",
+                            "tp_direction","tp_xoffset","tp_yoffset","fps_max","dbuffer"}) {
+      const auto value = screen.value(key,Json());
+      if (value.is_number_integer() || value.is_boolean()) info["falcon_screen"][key] = value;
+    }
+  }
+  if(failure.value("startup_failure",std::string())=="display_source_layout")
+    info["display_observation"]=observePanel(config);
+  if (beforeChild) return info;
+
+  static const std::set<std::string> phases{"display","data","interface","frame","presented"};
+  std::string trace;
+  {
+    const int fd=open(join(data,"lvgl-runtime.log").c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    if(fd<0)return info;
+    char block[4096];
+    while(trace.size()<32768){
+      const auto n=read(fd,block,sizeof(block));if(n<0&&errno==EINTR)continue;
+      if(n<=0)break;trace.append(block,size_t(n));
+    }
+    close(fd);
+  }
+  std::istringstream input(trace);
+  std::string line;
+  while (std::getline(input,line)) {
+    char stage[24]{};long long ms=0;
+    if (sscanf(line.c_str(),"NATIVE_STARTUP stage=%23[a-z_] elapsed_ms=%lld",stage,&ms)==2 &&
+        phases.count(stage) && ms>=0 && ms<=3600000 && info["native_startup"].size()<16) {
+      info["native_startup"].push_back({{"stage",stage},{"elapsed_ms",ms}});
+    } else if(line=="TOUCH_READY")info["touch_opened"]=true;
+    else if(line.compare(0,11,"TOUCH_OPEN ")==0) {
+      int opened=0,denied=0;
+      if(sscanf(line.c_str(),"TOUCH_OPEN opened=%d denied=%d",&opened,&denied)==2&&opened>=0&&opened<=32&&denied>=0&&denied<=32)
+        info["touch_probe"]={{"opened",opened},{"denied",denied}};
+    } else if (line.compare(0,14,"DISPLAY_PROBE ")==0) {
+      const auto probe=Json::parse(line.substr(14),nullptr,false);
+      if (!probe.is_object()) continue;
+      Json clean=Json::object();
+      for (const auto *key : {"primary","crtc","framebuffer","format","plane","native_format","query_rc","query_errno","attempts","atomic"}) {
+        const auto value=probe.value(key,Json());
+        if(value.is_number_integer()||value.is_boolean())clean[key]=value;
+      }
+      for (const auto *key : {"mode","stage","completion"}) {
+        const auto value=probe.value(key,Json());
+        if(!value.is_string())continue;
+        const auto name=value.get<std::string>();
+        if(name.size()<=48 && name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")==std::string::npos)
+          clean[key]=name;
+      }
+      if(!clean.empty())info["display_probe"]=clean;
+    }
+  }
+  return info;
+}
+std::string loadedFalconHash(std::atomic<bool> &cancel) {
+  struct Match { std::string path; unsigned count = 0; } match;
+  dl_iterate_phdr([](dl_phdr_info *module, size_t, void *context) {
+    auto &found = *static_cast<Match *>(context);
+    const std::string path = module->dlpi_name;
+    if (path.substr(path.find_last_of('/') + 1) == "libfalcon.so") {
+      ++found.count;
+      found.path = path;
+    }
+    return 0;
+  }, &match);
+  if (match.count != 1) return {};
+  try { return updates::fileHash(match.path, cancel); }
+  catch (...) { return {}; }
+}
 void elfBytes(const std::string &bytes,const std::string &platform) {
   if(bytes.size()<52||bytes.compare(0,4,"\177ELF")||bytes[5]!=1)fail("原生文件不是有效的 ELF");
   const auto machine=unsigned(uint8_t(bytes[18]))|(unsigned(uint8_t(bytes[19]))<<8);
@@ -98,7 +232,7 @@ struct File {int fd=-1;~File(){if(fd>=0)close(fd);}};
 struct HttpResult {long status=0;int code=0;std::string text;curl_off_t length=-1;};
 HttpResult http(const std::string &url,const std::string &node,std::atomic<bool> &cancel,
                 const std::string &file={},uint64_t expected=0,std::function<void(uint64_t)> progress={},
-                const std::string &body={},const std::string &token={},bool head=false) {
+                const std::string &body={},const std::string &token={},bool head=false,int64_t deadline=0) {
   const bool secure=url.compare(0,8,"https://")==0;
 #ifdef PENCHAT_NATIVE_DEVICE
   if(!secure)fail("版本回退服务必须使用 HTTPS");
@@ -114,6 +248,7 @@ HttpResult http(const std::string &url,const std::string &node,std::atomic<bool>
   if(!file.empty()){output.fd=open(file.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);if(output.fd<0)fail("版本回退下载文件无法创建");}
   Transfer t{{},&cancel,output.fd,0,expected?expected:2*1024*1024,std::move(progress)};
   auto *c=easy.get();curl_easy_setopt(c,CURLOPT_URL,url.c_str());curl_easy_setopt(c,CURLOPT_NOSIGNAL,1L);
+  if(deadline && deadline<=ticks())fail("上报时间已到");
   if(head)curl_easy_setopt(c,CURLOPT_NOBODY,1L);
   curl_easy_setopt(c,CURLOPT_CONNECTTIMEOUT_MS,8000L);curl_easy_setopt(c,CURLOPT_TIMEOUT_MS,120000L);
   curl_easy_setopt(c,CURLOPT_LOW_SPEED_LIMIT,1L);curl_easy_setopt(c,CURLOPT_LOW_SPEED_TIME,20L);
@@ -121,6 +256,25 @@ HttpResult http(const std::string &url,const std::string &node,std::atomic<bool>
   curl_easy_setopt(c,CURLOPT_USERAGENT,"PenChat-Rescue/1");curl_easy_setopt(c,CURLOPT_NOPROGRESS,0L);
   curl_easy_setopt(c,CURLOPT_XFERINFODATA,&t);
   curl_easy_setopt(c,CURLOPT_XFERINFOFUNCTION,+[](void *p,curl_off_t,curl_off_t,curl_off_t,curl_off_t)->int{return *static_cast<Transfer *>(p)->cancel?1:0;});
+  struct UploadClock {
+    CURL *easy; int64_t last; curl_off_t uploaded=0,received=0; int phase=0;
+  } clock{c,ticks()};
+  if(deadline) {
+    curl_easy_setopt(c,CURLOPT_CONNECTTIMEOUT_MS,30000L);
+    curl_easy_setopt(c,CURLOPT_TIMEOUT_MS,static_cast<long>(std::max<int64_t>(1,deadline-ticks())));
+    curl_easy_setopt(c,CURLOPT_LOW_SPEED_LIMIT,0L);
+    curl_easy_setopt(c,CURLOPT_XFERINFODATA,&clock);
+    curl_easy_setopt(c,CURLOPT_XFERINFOFUNCTION,+[](void *arg,curl_off_t,curl_off_t down,curl_off_t,curl_off_t up)->int {
+      auto &watch=*static_cast<UploadClock*>(arg);
+      curl_off_t tcp=0;curl_off_t tls=0;
+      curl_easy_getinfo(watch.easy,CURLINFO_CONNECT_TIME_T,&tcp);
+      curl_easy_getinfo(watch.easy,CURLINFO_APPCONNECT_TIME_T,&tls);
+      const int phase=tls>0?2:tcp>0?1:0;
+      if(phase>watch.phase||up>watch.uploaded||down>watch.received)watch.last=ticks();
+      watch.phase=phase;watch.uploaded=up;watch.received=down;
+      return ticks()-watch.last>=30000;
+    });
+  }
   curl_easy_setopt(c,CURLOPT_WRITEDATA,&t);
   curl_easy_setopt(c,CURLOPT_WRITEFUNCTION,+[](char *data,size_t a,size_t b,void *p)->size_t {
     auto &x=*static_cast<Transfer *>(p);const auto n=a*b;
@@ -192,14 +346,69 @@ int installationFlags(const std::string &version,const std::string &falconSha) {
   if(!verified.count(falconSha))fail("当前 Falcon 固件尚未核验低版本覆盖接口；备份已保留，可选择同版本匹配包");
   return 0x4000;
 }
-Json environment(const std::string &workspace,const std::string &modelPath,const std::string &screenPath) {
+namespace {
+Json treePropertyReport(const platform::TreeProperty &property) {
+  Json report={{"status",property.status}};
+  if(property.error)report["errno"]=property.error;
+  if(!property.present())return report;
+  report["bytes"]=property.value.size();
+  Json values=Json::array();
+  for(std::size_t begin=0;begin<property.value.size() && values.size()<8;) {
+    const auto end=property.value.find('\0',begin);
+    auto value=property.value.substr(begin,end==std::string::npos?end:end-begin);
+    begin=end==std::string::npos?property.value.size():end+1;
+    if(value.empty())continue;
+    if(value.size()>96 || value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ,._+-()")!=std::string::npos) {
+      values.push_back("[redacted]");continue;
+    }
+    // Preserve board names and compatible aliases, stripping ID-like tokens.
+    for(std::size_t p=0;p<value.size();) {
+      if(!std::isalnum(static_cast<unsigned char>(value[p]))){++p;continue;}
+      auto endOfToken=p;
+      unsigned digits=0;
+      while(endOfToken<value.size() && std::isalnum(static_cast<unsigned char>(value[endOfToken]))) {
+        if(std::isdigit(static_cast<unsigned char>(value[endOfToken])))++digits;
+        ++endOfToken;
+      }
+      if(digits>=6) {
+        value.replace(p,endOfToken-p,"[redacted]");
+        p+=10;
+      } else p=endOfToken;
+    }
+    values.push_back(std::move(value));
+  }
+  report["values"]=std::move(values);
+  return report;
+}
+
+Json deviceTreeReport(const platform::DeviceTree &tree) {
+  const auto location=[](const platform::TreeLocation &loc) {
+    return Json{{"model",treePropertyReport(loc.model)},{"compatible",treePropertyReport(loc.compatible)}};
+  };
+  return {{"source",tree.source},{"family",tree.identity.name()},
+          {"proc",location(tree.primary)},{"sysfs",location(tree.alternate)}};
+}
+}
+
+Json environment(const std::string &workspace,const std::string &modelPath,const std::string &screenPath,
+                 const std::string &alternateTree) {
   Json env={{"platform",""},{"abi_bits",sizeof(void*)*8},{"version",PENCHAT_VERSION},{"appid",PENCHAT_APP_ID},{"compatible",false},{"catalog_compatible",false},{"failure","unsupported_hardware"}};
-  std::string model,compatible;
-  try {model=fileText(modelPath,4096);if(modelPath=="/proc/device-tree/model")compatible=fileText("/proc/device-tree/compatible",4096);}catch(...){}
-  auto board=model+compatible;std::transform(board.begin(),board.end(),board.begin(),[](unsigned char c){return char(std::tolower(c));});
-  const auto identity=platform::identify(model,compatible);
+  const std::string fallback=alternateTree.empty() && modelPath=="/proc/device-tree/model" ?
+    "/sys/firmware/devicetree/base" : alternateTree;
+  const auto tree=modelPath=="/proc/device-tree/model"&&alternateTree.empty() ?
+    platform::systemDeviceTree():platform::probeDeviceTree(modelPath,fallback);
+  const auto &raw=std::string(tree.source)=="sysfs"?tree.alternate:tree.primary;
+  auto board=raw.model.value+raw.compatible.value;
+  std::transform(board.begin(),board.end(),board.begin(),[](unsigned char c){return char(std::tolower(c));});
+  const auto &identity=tree.identity;
+  env["device_tree"]=deviceTreeReport(tree);
   const std::string platform=identity.packageTarget();
   env["platform"]=platform;env["hardware_family"]=identity.name();env["soc"]=identity.soc;
+#if defined(__arm__) && defined(__ARM_PCS_VFP)
+  env["host_abi"] = "armhf";
+#elif defined(__aarch64__)
+  env["host_abi"] = "aarch64";
+#endif
   const unsigned requiredBits=platform=="rk3562"?64:platform=="cv1826-s"?32:0;
   env["catalog_compatible"]=requiredBits!=0&&requiredBits==sizeof(void*)*8;
   try {
@@ -209,6 +418,12 @@ Json environment(const std::string &workspace,const std::string &modelPath,const
   }catch(...){env["screen"]=nullptr;env["failure"]="screen_configuration";}
   auto payload=readJson(join(workspace,"assets/rescue/payload.json"));env["payload"]=payload;
   if(platform.empty())return env;
+#ifdef PENCHAT_NATIVE_DEVICE
+  const auto host=env.value("host_abi",std::string());
+  const bool abiMatches=env.value("catalog_compatible",false)&&
+    host==(platform=="rk3562"?"aarch64":"armhf");
+  env["catalog_compatible"]=abiMatches;
+#endif
   if(!env["catalog_compatible"].get<bool>()){env["failure"]="unsupported_host_abi";return env;}
   if(!payload.is_object()||!payload.value("platform",Json()).is_string()){env["failure"]="payload_metadata";return env;}
   if(payload.value("platform",std::string())!=platform||(platform=="rk3562"?64:32)!=int(sizeof(void*)*8)){env["failure"]="architecture_mismatch";return env;}
@@ -247,11 +462,102 @@ bool nativeAlive(const std::string &data) {
     for(size_t i=1;i+1<args.size();++i)if(args[i]=="--data-dir"&&normalize(args[i+1])==normalize(data))return true;
   }return false;
 }
+namespace {
+class QueueLock {
+  File file_;
+public:
+  QueueLock(const std::string &path,bool wait) {
+    file_.fd=open(path.c_str(),O_CREAT|O_RDWR|O_CLOEXEC|O_NOFOLLOW,0600);
+    if(file_.fd<0)fail("诊断队列不可访问");
+    while(flock(file_.fd,LOCK_EX|(wait?0:LOCK_NB))) {
+      if(errno==EINTR)continue;
+      if(!wait && errno==EWOULDBLOCK){close(file_.fd);file_.fd=-1;break;}
+      fail("诊断队列锁失败");
+    }
+  }
+  QueueLock(const std::string &path,int inherited) {
+    struct stat disk{},handle{};
+    if(inherited!=3 || lstat(path.c_str(),&disk) || !S_ISREG(disk.st_mode) ||
+       fstat(inherited,&handle)||disk.st_dev!=handle.st_dev||disk.st_ino!=handle.st_ino ||
+       flock(inherited,LOCK_EX|LOCK_NB))fail("诊断发送器锁无效");
+    file_.fd=inherited;
+  }
+  int descriptor()const{return file_.fd;}
+  bool held()const{return file_.fd>=0;}
+  void release(){if(held()){close(file_.fd);file_.fd=-1;}}
+};
+std::vector<std::string> fieldFiles(const std::string &folder) {
+  std::vector<std::string> out;
+  std::unique_ptr<DIR,decltype(&closedir)> dir(opendir(folder.c_str()),closedir);
+  if(!dir)fail("无法读取诊断队列");
+  while(auto *entry=readdir(dir.get())) {
+    const std::string name=entry->d_name;
+    if(name.size()==69 && name.substr(64)==".json" && hash(name.substr(0,64)))out.push_back(join(folder,name));
+  }
+  return out;
+}
+void startFieldSender(const std::string &exe,const std::string &folder) {
+  QueueLock owner(join(folder,"sender.lock"),false);
+  if(!owner.held())return;
+  if(chmod(exe.c_str(),0700))fail("诊断发送器不可执行");
+  posix_spawn_file_actions_t actions;
+  if(posix_spawn_file_actions_init(&actions))fail("无法启动诊断发送器");
+  int error=posix_spawn_file_actions_adddup2(&actions,owner.descriptor(),3);
+  for(int fd=0;fd<=2&&!error;++fd)
+    error=posix_spawn_file_actions_addopen(&actions,fd,"/dev/null",fd?O_WRONLY:O_RDONLY,0);
+  char *args[]={const_cast<char*>(exe.c_str()),const_cast<char*>(folder.c_str()),const_cast<char*>("--inherited-lock"),nullptr};
+  pid_t child=0;
+  if(!error)error=posix_spawn(&child,exe.c_str(),&actions,nullptr,args,environ);
+  posix_spawn_file_actions_destroy(&actions);
+  if(error)fail("无法启动诊断发送器");
+  std::thread([child]{int status;while(waitpid(child,&status,0)<0&&errno==EINTR){}}).detach();
+}
+}
+int sendFieldReports(const std::string &folder,const Config &config,int inherited) {
+  if(config.endpoint.empty()||config.token.empty()||!privateDirectory(folder))return 2;
+  const auto deadline=ticks()+180000;
+  const auto lockPath=join(folder,"sender.lock");
+  std::unique_ptr<QueueLock> owner(inherited<0?new QueueLock(lockPath,false):new QueueLock(lockPath,inherited));
+  if(!owner->held())return 0;
+  std::atomic<bool> cancel{false};
+  auto nodes=config.nodes;nodes.push_back("");
+  while(ticks()<deadline) {
+    std::string file;Json job;
+    {
+      QueueLock lock(join(folder,"queue.lock"),true);
+      for(const auto &entry:fieldFiles(folder)) {
+        auto record=readJson(entry,256*1024);
+        if(record.is_object()&&record.value("state",std::string())=="pending"&&record.value("due_ms",int64_t(0))<=nowMs()){
+          job=std::move(record);file=entry;break;
+        }
+      }
+      if(file.empty()){owner->release();return 0;}
+    }
+    const unsigned attempt=job.value("attempts",0u);
+    HttpResult reply;
+    try{reply=http(config.endpoint,nodes[attempt%nodes.size()],cancel,{},0,{},job.at("payload").dump(),config.token,false,deadline);}
+    catch(...){reply.code=7;}
+    const auto ack=Json::parse(reply.text,nullptr,false);
+    const bool sent=!reply.code&&reply.status==201&&ack.is_object()&&ack.value("ok",Json())==true;
+    QueueLock lock(join(folder,"queue.lock"),true);
+    auto current=readJson(file,256*1024);
+    if(current.is_object()&&current.value("id",std::string())==job.at("id")) {
+      current["attempts"]=attempt+1;
+      const bool temporary=reply.code||reply.status==429||reply.status>=500||reply.status/100==2;
+      current["state"]=sent?"sent":temporary?"pending":"failed";
+      current["due_ms"]=nowMs()+(attempt==0?10000:attempt==1?30000:120000);
+      durable(file,current);
+    }
+    if(!sent){owner->release();return 1;}
+  }
+  return 0;
+}
 struct Service::Impl {
   std::string workspace,data,publicRoot,root;Config config;Json env;
   mutable std::mutex mutex;std::condition_variable cv;std::thread worker,reporter;
   std::atomic<bool> cancelled{false},closing{false};
   Json published={{"status","idle"},{"releases",Json::array()}},reportState={{"status","idle"}};
+  std::string fieldFolder,fieldExe,lastField;
   Json command;std::deque<Json> reportQueue;bool busy=false,reportBusy=false;
   Impl(std::string w,std::string d,std::string p,Config c):workspace(std::move(w)),data(std::move(d)),publicRoot(std::move(p)),root(join(data,".rescue")),config(std::move(c)),env(environment(workspace)) {
 #ifndef PENCHAT_NATIVE_DEVICE
@@ -259,11 +565,57 @@ struct Service::Impl {
 #endif
     try {privateDir(root);privateDir(join(root,"reports"));}
     catch(...){published["storage_error"]="版本回退存储不可写，请检查可用空间和权限";}
+    env["rockchip_candidate"]=rockchipFieldCandidate(env);
+    const auto payload=env.value("payload",Json());
+    // The Y08 display adapter depends on the loaded Falcon ABI. It must also
+    // work in a regular CVI package without the private field uploader.
+    if(env.value("compatible",Json())==true && env.value("platform",Json())=="cv1826-s" &&
+       env.value("host_abi",Json())=="armhf") {
+      std::string actual;
+#ifndef PENCHAT_NATIVE_DEVICE
+      actual=env.value("fixture_falcon_sha256",std::string());
+#endif
+      if(actual.empty())actual=loadedFalconHash(closing);
+      if(hash(actual))env["falcon_sha256"]=actual;
+      env["y08_candidate"]=platform::y08DisplayCandidate(actual,"armhf");
+    }
+    if(payload.is_object() && payload.value("independent_reporter",false) &&
+       payload.value("extended_startup_diagnostics",false) && env.value("platform",std::string())=="cv1826-s" &&
+       payload.value("test_run",std::string()).size()==36) {
+      try {
+        const auto exe=join(workspace,"assets/rescue/penchat-field-upload");
+        if(updates::fileHash(exe,closing)!=payload.value("reporter_sha256",std::string()))fail("诊断发送器校验失败");
+#ifdef PENCHAT_NATIVE_DEVICE
+        verifyElf(exe,"cv1826-s");
+#endif
+        const auto folder=join(root,"field-reports");privateDir(folder);
+        fieldFolder=folder;fieldExe=exe;
+        if(!fieldFiles(folder).empty())startFieldSender(exe,folder);
+      }catch(...){published["reporter_error"]="独立诊断发送器不可用";}
+    }
+    const auto voiceProfiles=readJson(join(workspace,"assets/rescue/voice-profiles.json"));
+    const bool voiceTrial=payload.is_object() && payload.value("voice_trial",Json())==true;
+    if((voiceProfiles.is_array()&&!voiceProfiles.empty())||voiceTrial) {
+      auto actual=env.value("falcon_sha256",std::string());
+      if(actual.empty())actual=loadedFalconHash(closing);
+      if(hash(actual)) {
+        env["voice_trial"]=voiceTrial;
+        if(voiceProfiles.is_array())for(const auto &profile:voiceProfiles) {
+          if(profile.is_object() && profile.value("falcon_sha256",Json())==actual &&
+             profile.value("service_version",Json()).is_string()) {
+            env["voice_service_version"]=profile.at("service_version");
+            break;
+          }
+        }
+      }
+    }
     auto old=privateDirectory(root)?readJson(join(root,"install.json")):Json();
     if(old.is_object()&&old.value("operation",Json()).is_string()&&old.value("state",Json()).is_string())published["ticket"]=old;
     const bool spoolSafe=privateDirectory(root)&&privateDirectory(join(root,"reports"));
     std::unique_ptr<DIR,decltype(&closedir)> spool(spoolSafe?opendir(join(root,"reports").c_str()):nullptr,closedir);
-    if(spool)while(auto item=readdir(spool.get())) {
+    // Field builds resume their own envelopes above. Legacy receipts stay with
+    // their original build identity in the rescue thread's separate queue.
+    if(spool&&fieldFolder.empty())while(auto item=readdir(spool.get())) {
       const std::string name=item->d_name;
       if(name.size()!=69||name.substr(64)!=".json"||!hash(name.substr(0,64))||reportQueue.size()>=32)continue;
       const auto record=readJson(join(join(root,"reports"),name));
@@ -383,25 +735,83 @@ struct Service::Impl {
     try{privateDir(root);durable(join(root,"environment.json"),env);}catch(...){}
     for(;;) {
       Json job;{std::unique_lock<std::mutex> lock(mutex);cv.wait(lock,[this]{return closing||!command.is_null();});if(closing)return;job=command;command=nullptr;}
-      try{if(job["op"]=="list")list();else prepare(job["args"]);}catch(const std::exception &e){status(cancelled?"cancelled":"error",cancelled?"操作已取消":e.what());}
+      try{if(job["op"]=="list")list();else prepare(job["args"]);}catch(const std::exception &e){
+        status(cancelled?"cancelled":"error",cancelled?"操作已取消":e.what());
+        if(!cancelled&&!fieldFolder.empty()){
+          std::lock_guard<std::mutex> guard(mutex);
+          if(reportQueue.size()<32){reportQueue.push_back({{"code","runtime"},{"feature",{{"operation","rollback_error"}}}});cv.notify_all();}
+        }
+      }
       {std::lock_guard<std::mutex> lock(mutex);busy=false;}
     }
   }
   void reports() {
     for(;;) {
-      Json failure;{std::unique_lock<std::mutex> lock(mutex);cv.wait(lock,[this]{return closing||!reportQueue.empty();});if(closing)return;failure=reportQueue.front();reportQueue.pop_front();reportBusy=true;}
+      Json failure;{std::unique_lock<std::mutex> lock(mutex);cv.wait(lock,[this]{return closing||!reportQueue.empty();});if(closing && (fieldFolder.empty()||reportQueue.empty()))return;failure=reportQueue.front();reportQueue.pop_front();reportBusy=true;}
       try {
         privateDir(root);privateDir(join(root,"reports"));
-        const std::set<std::string> codes={"startup","runtime","architecture_mismatch","module","native_elf","payload_metadata","screen_configuration","timeout","unknown"};
+        const std::set<std::string> codes={"candidate_ready","startup","runtime","architecture_mismatch","module","native_elf","payload_metadata","screen_configuration","timeout","unsupported_hardware","unsupported_host_abi","unknown"};
         auto code=failure.value("code",std::string("unknown"));if(!codes.count(code))code="unknown";
-        const auto last=readJson(join(data,"last-exit.json"));Json signature=Json::object();
-        for(const char *key:{"status","signal"})if(last.is_object()&&last.contains(key)&&last[key].is_number_integer())signature[key]=last[key];
         const auto resumed=failure.value("fingerprint",std::string());
-        const auto fingerprint=hash(resumed)?resumed:digest(std::string(PENCHAT_VERSION)+env.value("platform",std::string())+env.value("payload",Json()).dump()+code+signature.dump());
-        const auto reportFile=join(join(root,"reports"),fingerprint+".json");
-        auto record=readJson(reportFile);const bool retry=failure.value("retry",false);
+        auto details = startupDetails(failure);
+        auto category = details.value("startup_failure", std::string());
+        if(failure.contains("exit_pid")&&(category=="early_exit"||category=="child_start"||category=="runtime")) {
+          const auto exit=readJson(join(data,"last-exit.json"));
+          const auto child=readJson(join(data,"native-exit.json"));
+          if(child.is_object()&&exit.is_object()&&child.value("pid",-1)>0&&child.value("pid",-1)==exit.value("pid",-2)&&child.at("pid")==failure.at("exit_pid")) {
+            const auto finalStage=startupDetails(child);
+            if(finalStage.contains("startup_failure")) {
+              details.update(finalStage);category=details.at("startup_failure").get<std::string>();
+            }
+          }
+        }
+        details.erase("exit_pid");
+        const auto stage=details.value("startup_stage",std::string());
+        const bool feature=failure.contains("feature");
+        const bool beforeChild = code=="unsupported_hardware" || category=="surface_attach" ||
+          category=="display_source_layout" || feature || category=="runtime_load" || category=="hardware_identity" ||
+          category == "display_firmware" || category == "native_elf" || stage == "runtime_loaded" ||
+          stage == "firmware_verified";
+        const auto exit = beforeChild || code=="candidate_ready" ? Json() : readJson(join(data,"last-exit.json"));
+        Json signature=Json::object();
+        for(const char *key:{"status","signal"})if(exit.is_object()&&exit.contains(key)&&exit[key].is_number_integer())signature[key]=exit[key];
+        if (!hash(resumed)) {
+          const auto hostAbi = env.value("host_abi", std::string());
+          if (hostAbi == "armhf" || hostAbi == "aarch64") details["host_abi"] = hostAbi;
+          const auto soc = env.value("soc", std::string());
+          if (!soc.empty()) details["soc"] = soc;
+          std::string falcon;
+#ifndef PENCHAT_NATIVE_DEVICE
+          falcon = env.value("fixture_falcon_sha256", std::string());
+#endif
+          if(falcon.empty())falcon=env.value("falcon_sha256",std::string());
+          if (falcon.empty() && (env.value("platform", std::string()) == "cv1826-s" || (env.value("payload",Json()).is_object()&&env["payload"].value("extended_startup_diagnostics",false))))
+            falcon = loadedFalconHash(closing);
+          if (hash(falcon)) details["falcon_sha256"] = falcon;
+        }
+        const auto buildPayload = env.value("payload",Json());
+        const auto buildTest = buildPayload.is_object() ? buildPayload.value("test_run",std::string()) : std::string();
+        const bool tagged = buildTest.size()==36 && buildTest.find_first_not_of("0123456789abcdef-")==std::string::npos;
+        const bool extended = extendedFieldBuild(buildPayload);
+        const bool rkReady=env.value("rockchip_candidate",false) && stage=="first_frame_presented";
+        if(code=="candidate_ready" && (!extended || (!rkReady &&
+           !platform::y08DisplayCandidate(details.value("falcon_sha256",std::string()),details.value("host_abi",std::string()))))) {
+          std::lock_guard<std::mutex> lock(mutex);reportBusy=false;continue;
+        }
+        const auto deviceTree = extended && buildPayload.value("platform",Json())=="rk3562" ?
+          env.value("device_tree",Json()) : Json();
+        const auto fingerprint=hash(resumed)?resumed:digest(std::string(PENCHAT_VERSION)+env.value("platform",std::string())+buildPayload.dump()+code+(feature?failure["feature"].dump():std::string())+signature.dump()+(details.empty()?std::string():details.dump())+(extended?runtimeLoadStep(failure):std::string())+(code=="unsupported_hardware"&&!deviceTree.is_null()?deviceTree.dump():std::string()));
+        const auto folder=fieldFolder.empty()?join(root,"reports"):fieldFolder;
+        std::unique_ptr<QueueLock> recordLock;
+        if(!fieldFolder.empty())recordLock.reset(new QueueLock(join(folder,"queue.lock"),true));
+        const auto reportFile=join(folder,fingerprint+".json");
+        auto record=readJson(reportFile,256*1024);const bool retry=failure.value("retry",false);
         const bool recent=record.is_object()&&record.value("fingerprint",std::string())==fingerprint&&nowMs()-record.value("time_ms",int64_t(0))<86400000;
+        if(!fieldFolder.empty() && recent && !retry) {
+          const auto count=record.value("count",1u);record["count"]=count+failure.value("occurrences",1u);record["last_ms"]=nowMs();durable(reportFile,record);
+        }
         if(!retry&&recent&&record.value("state",std::string())!="pending") {
+          if(!fieldFolder.empty()){std::lock_guard<std::mutex> lock(mutex);lastField=reportFile;}
           std::lock_guard<std::mutex> lock(mutex);reportState={{"status",record.value("state",std::string("pending"))},{"id",record.value("id",std::string())},{"deduplicated",true}};
         } else {
           const auto id=recent?record.value("id",uuid()):uuid();
@@ -409,7 +819,10 @@ struct Service::Impl {
             {"app",{{"appid",PENCHAT_APP_ID},{"name",PENCHAT_NAME},{"version",PENCHAT_VERSION},{"platform","linux-rescue"}}},{"description","启动版本回退自动精简诊断"},
             {"screen",env.value("screen",Json())},{"rescue",{{"code",code},{"platform",env["platform"]},{"abi_bits",env["abi_bits"]},
               {"package_platform",env.value("payload",Json()).is_object()?env["payload"].value("platform",std::string()):std::string()}}}};
-          auto exit=readJson(join(data,"last-exit.json"));for(const char *key:{"status","pid","runtimeId","ownerGeneration","time_ms"})if(exit.is_object()&&exit.contains(key)&&exit[key].is_number())payload["rescue"][key]=exit[key];
+          payload["rescue"].update(details);
+          if(code=="candidate_ready")payload["type"]="candidate_ready";
+          if(feature){payload["type"]="feature_error";payload["feature"]=failure.at("feature");}
+          for(const char *key:{"status","pid","runtimeId","ownerGeneration","time_ms"})if(exit.is_object()&&exit.contains(key)&&exit[key].is_number())payload["rescue"][key]=exit[key];
           for(const char *key:{"wait_errno","wait_status","requested_signal","native_signal","native_fault_signal"})
             if(exit.is_object()&&exit.contains(key)&&exit[key].is_number_integer())payload["rescue"][key]=exit[key];
           for(const char *key:{"wait_status_available","ipc_eof"})
@@ -420,24 +833,36 @@ struct Service::Impl {
             if(allowed.count(value))payload["rescue"][key]=value;
           }
           payload["diagnostics"]=diagnosticSummary(data);
-          const auto buildTest=env.value("payload",Json()).is_object()?env["payload"].value("test_run",std::string()):std::string();
-          if(buildTest.size()==36&&buildTest.find_first_not_of("0123456789abcdef-")==std::string::npos)payload["rescue"]["test_run"]=buildTest;
+          if(extended) {
+            payload["description"]=code=="candidate_ready"?"候选显示已提交首帧并打开触控":feature?"功能错误自动诊断":"启动版本回退自动诊断";
+            payload["startup_diagnostics"]=extendedStartup(data,failure,beforeChild);
+            if(deviceTree.is_object())payload["startup_diagnostics"]["device_tree"]=deviceTree;
+          }
+          if(tagged)payload["rescue"]["test_run"]=buildTest;
           if(recent)payload=record.at("payload");
           else {
             unsigned retained=0;privateDir(join(root,"reports"));
-            std::unique_ptr<DIR,decltype(&closedir)> dir(opendir(join(root,"reports").c_str()),closedir);
+            std::unique_ptr<DIR,decltype(&closedir)> dir(opendir(folder.c_str()),closedir);
             if(dir)while(auto entry=readdir(dir.get())) {
               const std::string name=entry->d_name;if(name.size()!=69||name.substr(64)!=".json"||!hash(name.substr(0,64)))continue;
-              const auto path=join(join(root,"reports"),name);const auto old=readJson(path);
+              const auto path=join(folder,name);const auto old=readJson(path,256*1024);
               if(old.is_object()&&old.value("state",std::string())!="pending"&&nowMs()-old.value("time_ms",int64_t(0))>=86400000)unlink(path.c_str());else ++retained;
             }
-            if(retained>=32)fail("版本回退诊断队列已满");
+            if(retained>=(fieldFolder.empty()?32u:128u))fail("版本回退诊断队列已满");
             record={{"id",id},{"fingerprint",fingerprint},{"time_ms",nowMs()},{"payload",payload},{"attempts",0},{"due_ms",0}};
           }
           if(retry){record["attempts"]=0;record["due_ms"]=0;}
+          if(!fieldFolder.empty()){
+            if(!record.contains("count"))record["count"]=failure.value("occurrences",1u);
+            record["last_ms"]=nowMs();
+            record["payload"]["occurrences"]={{"count",record.at("count")},{"first_ms",record.at("time_ms")},{"last_ms",record.at("last_ms")}};
+          }
           record["state"]="pending";durable(reportFile,record);
           if(config.endpoint.empty()||config.token.empty()) {
             std::lock_guard<std::mutex> lock(mutex);reportState={{"status","disabled"},{"message","此构建未配置版本回退日志服务"}};
+          } else if(!fieldFolder.empty()) {
+            {std::lock_guard<std::mutex> guard(mutex);lastField=reportFile;reportState={{"status","pending"},{"id",id}};}
+            startFieldSender(fieldExe,folder);
           } else {
             bool sent=false;
             for(unsigned attempt=record.value("attempts",0u);attempt<4&&!closing;++attempt) {
@@ -479,7 +904,12 @@ Json Service::state()const {
      (disk.value("state",std::string())=="failed"||disk.value("state",std::string())=="unknown")) {
     p_->published["ticket"]=disk;p_->published["status"]=disk.at("state");
   }
-  auto result=p_->published;result["report"]=p_->reportState;result["busy"]=p_->busy;return result;
+  auto result=p_->published;result["report"]=p_->reportState;result["busy"]=p_->busy;
+  if(!p_->lastField.empty()) {
+    const auto record=readJson(p_->lastField,256*1024);
+    if(record.is_object())result["report"]={{"id",record.at("id")},{"status",record.at("state")}};
+  }
+  return result;
 }
 Json Service::request(const std::string &op,const Json &args) {
   if(op!="list"&&op!="prepare")fail("未知版本回退操作");
@@ -496,8 +926,29 @@ void Service::cancel(){
   p_->cancelled=true;p_->published["status"]="cancelled";
 }
 void Service::report(const Json &failure,bool retry) {
-  std::lock_guard<std::mutex> lock(p_->mutex);if(p_->reportQueue.size()>=32)return;
-  Json report={{"code",failure.value("code",std::string("unknown"))},{"retry",retry}};p_->reportQueue.push_back(report);p_->cv.notify_all();
+  std::lock_guard<std::mutex> lock(p_->mutex);
+  auto report = startupDetails(failure);
+  const auto step = runtimeLoadStep(failure);
+  if (!step.empty()) report["runtime_load_step"] = step;
+  report["code"] = failure.value("code",std::string("unknown"));
+  if(failure.contains("operation")) {
+    if(p_->fieldFolder.empty())return;
+    auto operation=failure.value("operation",std::string());
+    if(failure.value("cancelled",Json())==true||failure.value("curl_code",Json())==42)return;
+    auto clean=fieldDetails(operation,failure);
+    if(clean.is_null())return;
+    report["feature"]=std::move(clean);
+  }
+  report["retry"] = retry;
+  if(!p_->fieldFolder.empty()&&!retry) {
+    for(auto &queued:p_->reportQueue) {
+      auto same=queued;same.erase("occurrences");
+      if(same==report){const auto n=queued.value("occurrences",1u);queued["occurrences"]=std::min(n,1000000u)+1;return;}
+    }
+  }
+  if(p_->reportQueue.size()>=128){p_->reportState={{"status","failed"},{"message","诊断待写队列已满"}};return;}
+  p_->reportQueue.push_back(std::move(report));
+  p_->cv.notify_all();
 }
 Json Service::authorize(const Json &ticket) {
   p_->requireHostAbi();

@@ -16,6 +16,7 @@ class ScanPlatform {
 public:
   virtual ~ScanPlatform()=default;
   virtual void reserve(const Json &lease)=0;
+  virtual const Json &reservedLease() const=0;
   virtual void start()=0;
   virtual bool readFrame(const FrameConsumer &)=0;
   virtual bool keyEvent(bool &, std::int64_t *timestamp=nullptr)=0;

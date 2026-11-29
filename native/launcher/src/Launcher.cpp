@@ -1,6 +1,6 @@
 #include "jquick_config.h"
 #include "RuntimeIdentity.hpp"
-#include "../../platform/identity.hpp"
+#include "../../platform/device_tree.hpp"
 #include "JQuickContext.h"
 #include "jqutil_v2/jqutil.h"
 #include "jsmodules/JSCModuleExtension.h"
@@ -17,6 +17,7 @@
 #include "ScreenPower.hpp"
 #ifdef PENCHAT_CVI_PLATFORM
 #include "composite.hpp"
+#include "Y08Surface.hpp"
 #endif
 namespace JQuick { class PackageInfo; }
 #include <signal.h>
@@ -81,6 +82,7 @@ class Launcher : public JQBaseObject {
 #endif
   }
   Bson lastExit_;
+  std::string launcherStage_,launcherFailure_;
   bool exitPending_=false;
   std::string exitReason_;
   bool lastFocused_=false,lastPanel_=false,pageAttached_=false;
@@ -139,6 +141,10 @@ class Launcher : public JQBaseObject {
     if(result==pid_||(result<0&&error==ECHILD))reaped(status,result<0,error);
   }
 #ifdef PENCHAT_CVI_PLATFORM
+  Y08Surface y08Surface_;
+  int y08BoundGeneration_ = 0;
+  unsigned y08FrameBaseline_ = 0;
+  bool y08Direct_ = false, childReady_ = false;
   std::uint64_t focusSequence_ = 0;
   int generation_ = 0;
 #endif
@@ -173,6 +179,7 @@ class Launcher : public JQBaseObject {
     }
 #ifdef PENCHAT_CVI_PLATFORM
     penchat_compositor::Composite::instance().stop();
+    y08Direct_ = childReady_ = false;
 #endif
   }
 
@@ -220,8 +227,49 @@ public:
     std::lock_guard<std::mutex> lock(mutex_);
     stopLocked();
   }
+#ifdef PENCHAT_CVI_PLATFORM
+  void bindY08Surface(JQFunctionInfo &info) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto context = info.GetContext();
+    auto &result = info.GetReturnValue();
+    int32_t generation = 0;
+    if (!JS_IsNumber(info[1]) || JS_ToInt32(context, &generation, info[1]) < 0 ||
+        generation <= 0 || generation < lease_.generation() || generation < y08BoundGeneration_) {
+      result.Set("stale");return;
+    }
+    if (y08BoundGeneration_ != generation) {
+      if (y08Direct_) {
+        auto &composite=penchat_compositor::Composite::instance();
+        composite.focus(false);y08Surface_.clear();
+        y08FrameBaseline_=composite.stats().outputFrames;ready_=childReady_=false;
+      } else y08Surface_.clear();
+      y08BoundGeneration_ = generation;
+    }
+    try {
+      const auto screen=penchat::Screen::fromConfig(penchat::Json::parse(
+        penchat::fileText("/etc/miniapp/resources/cfg.json",65536)),true);
+      const bool bound=y08Surface_.bind(context,info[0],screen.width,screen.height);
+      if (!bound) { result.Set("pending");return; }
+      if (JS_IsBool(info[2]) && JS_ToBool(context,info[2]) &&
+          !y08Surface_.pattern(screen.width,screen.height)) { y08Surface_.clear();result.Set("pattern_failed");return; }
+      result.Set("bound");
+    } catch (const std::exception &) { y08Surface_.clear();result.Set("surface_abi"); }
+  }
+  void releaseY08Surface(JQFunctionInfo &info) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    int32_t generation = 0;
+    if (JS_IsNumber(info[0]) && JS_ToInt32(info.GetContext(), &generation, info[0]) == 0 &&
+        generation==y08BoundGeneration_) {
+      if (y08Direct_) penchat_compositor::Composite::instance().focus(false);
+      y08Surface_.clear();
+    }
+    info.GetReturnValue().Set(true);
+  }
+#endif
   void start(JQAsyncInfo &info) {
     std::lock_guard<std::mutex> lock(mutex_);
+    launcherStage_ = "runtime_loaded";
+    launcherFailure_.clear();
     if(!screenPower_.running())screenPower_.start([this](const penchat::ScreenPower::State &state){publishPower(state);});
     auto o = info[0];
     auto workspace = o["workspace"].string_value(),
@@ -242,32 +290,61 @@ public:
     rename((data+"/lvgl-runtime.log").c_str(),(data+"/lvgl-runtime.previous.log").c_str());
     auto binary = workspace + "/assets/bin/penchat-lvgl";
 #ifdef PENCHAT_NATIVE_DEVICE
+    const auto &hardware=penchat::platform::systemDeviceTree().identity;
 #ifdef PENCHAT_CVI_PLATFORM
+    const auto expectedFamily=penchat::platform::Family::Cvi;
     const bool executableMatches=penchat::runtimeExecutableMatches(binary.c_str(),32,40);
 #else
+    const auto expectedFamily=penchat::platform::Family::Rockchip;
     const bool executableMatches=penchat::runtimeExecutableMatches(binary.c_str(),64,183);
 #endif
-    if(!executableMatches){info.postError("原生程序不存在或架构不匹配，请使用版本回退");return;}
+    if(ownId_!=PENCHAT_APP_ID||hardware.family!=expectedFamily) {
+      launcherFailure_="hardware_identity";info.postError("原生程序的硬件族或应用身份不匹配");return;
+    }
+    if(!executableMatches){launcherFailure_="native_elf";info.postError("原生程序不存在或架构不匹配，请使用版本回退");return;}
 #endif
     chmod(binary.c_str(), 0755);
     int pair[2];
     if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair)) {
+      launcherFailure_ = "child_start";
       info.postError("socketpair failed");
       return;
     }
 #ifdef PENCHAT_CVI_PLATFORM
     try {
-      const auto hardware=penchat::platform::identify(penchat::fileText("/proc/device-tree/model",4096),penchat::fileText("/proc/device-tree/compatible",4096));
-      if(ownId_!=PENCHAT_APP_ID||hardware.family!=penchat::platform::Family::Cvi)
-        throw std::runtime_error("CVI compositor hardware/application identity mismatch");
+      launcherFailure_ = "screen_configuration";
       const auto screen=penchat::Screen::fromConfig(penchat::Json::parse(penchat::fileText("/etc/miniapp/resources/cfg.json",65536)),true);
-      const auto slot=penchat_compositor::locateCviDisplay();
-      pinDisplayRelay();
-      penchat_compositor::Composite::instance().start(slot,screen.width,screen.height,[&](int socket,int shared) {
-        pid_=penchat_compositor::spawnApplication(binary,socket,shared,pair[1],data,workspace);
+      launcherStage_ = "screen_configured";
+      launcherFailure_ = "display_firmware";
+      const auto spawn = [&](int socket,int shared) {
+        try {
+          pid_=penchat_compositor::spawnApplication(binary,socket,shared,pair[1],data,workspace);
+          launcherStage_ = "child_started";
+        } catch (...) {
+          launcherFailure_ = "child_start";
+          throw;
+        }
         return pid_;
-      });
+      };
+      if(o["observeY08"].bool_value()){
+        launcherStage_="firmware_verified";
+        launcherFailure_="surface_attach";
+        if(y08BoundGeneration_!=lease_.generation() || !y08Surface_.bound())
+          throw std::runtime_error("S7 Pro 页面未取得可用的原生显示区域");
+        launcherStage_="surface_attached";
+        launcherFailure_="compositor_init";
+        penchat_compositor::Composite::instance().startDirect(screen.width,screen.height,spawn,
+          [this](const std::uint8_t *pixels,int w,int h) { return y08Surface_.submit(pixels,w,h); });
+        y08FrameBaseline_=0;y08Direct_ = true;
+      } else {
+        const auto slot=penchat_compositor::locateCviDisplay();
+        launcherStage_ = "firmware_verified";
+        launcherFailure_ = "compositor_init";
+        pinDisplayRelay();
+        penchat_compositor::Composite::instance().start(slot,screen.width,screen.height,spawn);
+      }
       close(pair[1]); fd_=pair[0]; focusSequence_=0; generation_=0;
+      launcherFailure_.clear();
     } catch(const std::exception& error) {
       close(pair[0]);close(pair[1]);stopLocked();info.postError(error.what());return;
     }
@@ -301,9 +378,11 @@ public:
     close(pair[1]);
     if (child < 0) {
       close(pair[0]);
+      launcherFailure_ = "child_start";
       info.postError("fork failed");
       return;
     }
+    launcherStage_ = "child_started";
     pid_ = child;
     fd_ = pair[0];
 #endif
@@ -325,6 +404,13 @@ public:
     if(messageType=="exit")exitReason_="explicit_exit";
     if(messageType=="init")pageAttached_=true;
     if(messageType=="page.detach")pageAttached_=false;
+#ifdef PENCHAT_CVI_PLATFORM
+    if(y08Direct_&&(messageType=="page.detach"||messageType=="exit"||
+        (messageType=="visibility"&&!input[0]["visible"].bool_value()))) {
+      penchat_compositor::Composite::instance().focus(false);
+      y08Surface_.clear();
+    }
+#endif
     if(messageType=="window.focus")lastFocused_=input[0]["focused"].bool_value();
     if(messageType=="system.overlay.status")lastPanel_=input[0]["panel_visible"].bool_value();
     if(messageType=="page.detach"||(messageType=="visibility"&&!input[0]["visible"].bool_value())) {
@@ -347,7 +433,8 @@ public:
             // windows are already blended above LVGL, including partial covers.
             const bool inputActive=message.value("active",false);
             const auto power=screenPower_.state();
-            penchat_compositor::Composite::instance().focus(message.value("displayActive",inputActive)&&
+            penchat_compositor::Composite::instance().focus((!y08Direct_||y08Surface_.bound()) &&
+              message.value("displayActive",inputActive)&&
               (!power.available||(power.known&&power.awake)));
           }
         }
@@ -361,10 +448,13 @@ public:
     std::lock_guard<std::mutex> lock(mutex_);
     reap();
     Bson::object state{{"runtimeId",lease_.runtime()},{"ownerGeneration",lease_.generation()},{"lastExit",lastExit_},{"alive", pid_ > 0 && fd_ >= 0}, {"pid", int(pid_)},{"ready",ready_},{"screen",screenDescriptor_},{"head_route_error",headRoute_.failure()},{"head_route_clients",int(headRoute_.clients())},{"observer_active",observingPen_}};
+    state["startup_stage"] = launcherStage_;
+    state["startup_failure"] = launcherFailure_;
 #ifdef PENCHAT_CVI_PLATFORM
     const auto compositor=penchat_compositor::Composite::instance().stats();
     state["display_frames"]=int(compositor.outputFrames);state["system_frames"]=int(compositor.systemFrames);
     state["display_focused"]=compositor.focused;state["display_restored"]=compositor.originalRestored;
+    state["display_submission_median_ms"]=compositor.presentMedianMs;
     state["display_reason"]=compositor.reason;state["display_profile"]=compositor.profile;state["display_firmware_sha256"]=compositor.firmwareSha;
 #endif
     info.GetReturnValue().Set(state);
@@ -454,7 +544,12 @@ public:
         std::string error;
         auto j = Bson::parse(std::string(b, n), error);
         if (error.empty()) {
-          if(j["type"].string_value()=="ready")ready_=true;
+          if(j["type"].string_value()=="ready") {
+#ifdef PENCHAT_CVI_PLATFORM
+            if (y08Direct_) { childReady_=true;continue; }
+#endif
+            ready_=true;
+          }
           if(j["type"].string_value()=="native.exit")noteExitReason(j["reason"].string_value());
           if(j["type"].string_value()=="fatal")noteExitReason("runtime_error");
           if(j["type"].string_value()=="booted")screenDescriptor_=j["screen"];
@@ -470,6 +565,13 @@ public:
         break;
     }
     reap();
+#ifdef PENCHAT_CVI_PLATFORM
+    if (y08Direct_ && childReady_ && !ready_ && pid_>0 &&
+        penchat_compositor::Composite::instance().stats().outputFrames>y08FrameBaseline_) {
+      launcherStage_="first_frame_presented";ready_=true;
+      messages.push_back(Bson::object{{"type","ready"},{"generation",lease_.generation()}});
+    }
+#endif
     if(exitPending_) {messages.push_back(lastExit_);exitPending_=false;}
     info.GetReturnValue().Set(Bson(messages));
   }
@@ -481,7 +583,11 @@ public:
     }
     if(o["preservePublic"].bool_value()&&pid_>0)
       penchat::atomicText(ownData_+"/.rescue-preserve-public",penchat::Json{{"pid",int(pid_)},{"time_ms",penchat::nowMs()}}.dump());
-    if(exitReason_.empty())exitReason_="requested_stop";stopLocked();screenPower_.stop();
+    if(exitReason_.empty())exitReason_="requested_stop";stopLocked();
+#ifdef PENCHAT_CVI_PLATFORM
+    y08Surface_.clear();
+#endif
+    screenPower_.stop();
     info.post(Bson::object{{"ok", true}});
   }
 };
@@ -496,6 +602,10 @@ JSValue createRuntime(JSContext *ctx) {
   tpl->SetProtoMethod("reopen", &Launcher::reopen);
   tpl->SetProtoMethod("send", &Launcher::send);
   tpl->SetProtoMethod("poll", &Launcher::poll);
+#ifdef PENCHAT_CVI_PLATFORM
+  tpl->SetProtoMethod("bindY08Surface", &Launcher::bindY08Surface);
+  tpl->SetProtoMethod("releaseY08Surface", &Launcher::releaseY08Surface);
+#endif
   tpl->SetProtoMethod("ocrRoute", &Launcher::ocrRoute);
   tpl->SetProtoMethod("observePen", &Launcher::observePen);
   tpl->SetProtoMethod("ocrStroke", &Launcher::ocrStroke);

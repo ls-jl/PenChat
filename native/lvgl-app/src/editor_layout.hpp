@@ -27,18 +27,19 @@ struct EditorLayout {
   bool portrait=false, docked=false, compact=false, compactFull=false;
   bool rounded=false, officialShortcut=false;
   ScreenSafety safety() const { return {width,height,rounded}; }
+  bool voice=false;
   int panelTop=0, textAreaWidth=0, keyboardLift=0;
   int keyInset=0, keySpan=0;
   int keyGap=4, rowGap=6, keyMargin=4;
   double keyWidth;
   EditorLayout(int w, int h, bool selectionOnly = false, bool chatComposer = false,
                bool swapWideSides = false, bool compactExpanded = false,
-               bool inlineReveal = false, const KeyboardDesign &design = keyboardDesign(), bool roundedScreen = false, const UiMetrics &ui = UiMetrics(), bool quickOfficial = false) :
+               bool inlineReveal = false, const KeyboardDesign &design = keyboardDesign(), bool roundedScreen = false, const UiMetrics &ui = UiMetrics(), bool quickOfficial = false, bool voiceInput = false) :
       metrics(ui),
       keyMetrics(design.keys),compositionMetrics(design.composition),candidateMetrics(design.candidates),
       controlMetrics(design.controls),compactMetrics(design.compact),popupMetrics(design.popups),
       nativeWidth(w),nativeHeight(h),width(w),height(h) {
-    rounded=roundedScreen;officialShortcut=quickOfficial;
+    rounded=roundedScreen;officialShortcut=quickOfficial;voice=voiceInput;
     keyGap=design.keys.gap;rowGap=design.keys.rowGap;keyMargin=design.keys.margin;
     keyTop=design.wide.keyTop;bottomHeight=design.controls.height;
     candidateY=compositionY=design.wide.keyTop;
@@ -67,7 +68,8 @@ struct EditorLayout {
     if(swapped) {keyInset=w-split;textX=design.wide.inset;}
     if(compactFull) {
       split=keySpan=w;keyInset=0;
-      textX=officialShortcut?std::max(design.compact.textLeading,3*controlMetrics.height+4*controlMetrics.gap):design.compact.textLeading;textWidth=std::max(1,w-textX-design.compact.textTrailing);
+      const int controls=2+int(officialShortcut)+int(voice);
+      textX=std::max(design.compact.textLeading,controls*controlMetrics.height+(controls+1)*controlMetrics.gap);textWidth=std::max(1,w-textX-design.compact.textTrailing);
       textY=candidateY=compositionY=actionsY=0;textHeight=design.compact.headerHeight;
       keyTop=design.compact.headerHeight+design.compact.headerGap;
       bottomHeight=design.controls.height;bottomY=h-bottomHeight-design.compact.bottomInset;
@@ -137,6 +139,10 @@ struct EditorLayout {
   int compactTouchWidth() const { return compact&&!compactFull?int(std::ceil(double(controlMetrics.height)*256/scaleX())):controlMetrics.height; }
   int controlHeight() const { return compact&&!compactFull?int(std::ceil(double(controlMetrics.height)*256/scaleY())):controlMetrics.height; }
   using Popup=KeyboardRect;
+  Popup emojiPanel() const {
+    const auto margin=metrics.dp(4);
+    return {keyInset+margin,keyTop,std::max(1,keySpan-2*margin),std::max(1,height-keyTop-margin)};
+  }
   std::vector<KeyPlacement> placeKeys(const KeyboardKeys &keys) const {
     std::vector<KeyPlacement> result;
     auto row=[&](const KeyRow &r,int y,int h,int left,int right,double equal) {
@@ -281,6 +287,7 @@ struct EditorLayout {
     if(compactFull) {
       std::vector<Action> a{{"cancel",gap,c.height,0},{singleLineOcr?"clipboard":"tools",2*gap+c.height,c.height,0}};
       if(officialShortcut)a.push_back({"official",3*gap+2*c.height,c.height,0});
+      if(voice)a.push_back({"voice",(3+int(officialShortcut))*gap+(2+int(officialShortcut))*c.height,c.height,0});
       a.push_back({"done",width-compactMetrics.doneWidth-compactMetrics.bottomInset,compactMetrics.doneWidth,bottomY});
       return a;
     }
@@ -289,6 +296,7 @@ struct EditorLayout {
       if(!chat)a.push_back({"cancel",0,c.portraitCancelWidth,actionsY});
       if(!singleLineOcr)a.push_back({"ocr-mode",0,c.portraitOcrWidth,actionsY});
       if(officialShortcut)a.push_back({"official",0,c.officialWidth,actionsY});
+      if(voice)a.push_back({"voice",0,c.height,actionsY});
       a.push_back({"clipboard",0,c.portraitClipboardWidth,actionsY});
       int total=0;for(const auto &v:a)total+=v.width;
       const int spacing=a.size()>1?(textWidth-total)/int(a.size()-1):0;int x=textX;
@@ -302,7 +310,10 @@ struct EditorLayout {
     const int ocr=compact?compactTouchWidth():c.ocrWidth;
     const int doneX=textRight()-clip-gap-c.doneWidth;
     const int official=officialShortcut?c.officialWidth+gap:0;
-    std::vector<Action> a{{"cancel",textX,textWidth-clip-c.doneWidth-official-2*gap-(singleLineOcr?0:ocr+gap),actionsY}};
+    const int cancelWidth=textWidth-clip-c.doneWidth-official-2*gap-(singleLineOcr?0:ocr+gap);
+    const int voiceWidth=voice?std::min(c.height,std::max(1,cancelWidth-gap)):0;
+    std::vector<Action> a{{"cancel",textX,std::max(1,cancelWidth-(voice?voiceWidth+gap:0)),actionsY}};
+    if(voice)a.push_back({"voice",textX+cancelWidth-voiceWidth,voiceWidth,actionsY});
     if(!singleLineOcr)a.push_back({"ocr-mode",doneX-gap-ocr,ocr,actionsY});
     if(officialShortcut)a.push_back({"official",doneX-(singleLineOcr?0:ocr+gap)-gap-c.officialWidth,c.officialWidth,actionsY});
     a.push_back({"done",doneX,c.doneWidth,actionsY});

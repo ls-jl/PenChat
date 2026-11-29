@@ -48,6 +48,36 @@ def editor(app):
 def clear_selection(app):
     s=app.diag();app.tap(s['width']-4,s['height']//2);time.sleep(.08)
 
+def reopen_after_message_copy(width,height):
+    with tempfile.TemporaryDirectory(prefix='penchat-copy-reopen-') as tmp:
+        folder=pathlib.Path(tmp);fixture(folder);ui.port=1
+        app=ui.Native(BINARY,folder,official_adapter=False,screen={'width':width,'height':height})
+        try:
+            bounds_tap(app,app.diag()['composer_text_bounds'])
+            ui.wait_for(lambda:editor(app)['active'])
+            app.editor_action('done')
+            ui.wait_for(lambda:not editor(app)['active'])
+            before=app.diag()
+            user=before['message_interactions']['bubbles']['u']
+            app.long_press((user[0]+user[2])//2,(user[1]+user[3])//2)
+            ui.wait_for(lambda:bool(app.diag()['message_interactions']['actions']))
+            bounds_tap(app,app.diag()['message_interactions']['actions']['copy'])
+            ui.wait_for(lambda:ro(app)['clipboard_bytes']==len('Question word'))
+            after=app.diag()
+            assert not after['modal'] and after['session']==before['session']
+            assert after['scroll_y']==before['scroll_y'] and after['draft_length']==before['draft_length']
+            bounds_tap(app,after['composer_text_bounds'])
+            assert editor(app)['active'],f'{width}x{height}: copied text but could not reopen the keyboard'
+            ui.wait_for(lambda:not app.diag().get('surface_motion',False))
+            e=editor(app);b=e['text_bounds'];space=e['coordinate_space']
+            app.tap(round((b[0]+5)*width/space['width']),round((b[1]+8)*height/space['height']))
+            ui.wait_for(lambda:editor(app)['menu'])
+            app.editor_action('paste')
+            assert editor(app)['length']==len('Question word')
+            app.editor_action('done')
+            ui.wait_for(lambda:app.diag()['draft_length']==len('Question word'))
+        finally:app.close()
+
 def run(width,height):
     with tempfile.TemporaryDirectory(prefix='penchat-select-') as tmp:
         folder=pathlib.Path(tmp);fixture(folder);ui.port=1
@@ -55,7 +85,9 @@ def run(width,height):
         try:
             r=next(r for r in ro(app)['regions'] if r['key']=='a')
             b=r['parts'][0];x=b[0]+14;y=b[1]+14
-            press(app,x,y);time.sleep(.66)
+            press(app,x,y);time.sleep(.62)
+            assert not ro(app)['selected'],ro(app)
+            time.sleep(.12)
             assert ro(app)['selected'] and not ro(app)['menu'],ro(app)
             press(app,x,y,False);ui.wait_for(lambda:ro(app)['menu'])
             assert ro(app)['start']==0 and ro(app)['end']==5,ro(app)
@@ -72,7 +104,7 @@ def run(width,height):
             assert ro(app)['start']==0 and ro(app)['end']==5
             # Existing handles can cross; the fixed endpoint remains anchored.
             clear_selection(app)
-            app.long_press(x+78,y,.66)
+            app.long_press(x+78,y,.74)
             assert ro(app)['start']==6 and ro(app)['end']==11,ro(app)
             hx,hy=ro(app)['handle_grips'][-1]
             press(app,hx,hy);press(app,x-6,y);press(app,x-6,y,False,cancelled=True);time.sleep(.08)
@@ -82,11 +114,11 @@ def run(width,height):
             assert ro(app)['start']==0 and ro(app)['end']==6,ro(app)
             # Movement before the long hold remains a scroll even after pausing.
             clear_selection(app)
-            press(app,x,y);press(app,x,y+20);time.sleep(.66)
+            press(app,x,y);press(app,x,y+20);time.sleep(.74)
             assert not ro(app)['selected'] and not ro(app)['menu'],ro(app)
             press(app,x,y+20,False)
             clear_selection(app)
-            press(app,x,y);time.sleep(.66);press(app,x+90,y);time.sleep(.08)
+            press(app,x,y);time.sleep(.74);press(app,x+90,y);time.sleep(.08)
             assert ro(app)['gesture']==5 and ro(app)['end']>5,ro(app)
             before=ro(app)['end'];press(app,x+90,y,False)
             assert ro(app)['menu'] and not editor(app)['active']
@@ -97,7 +129,7 @@ def run(width,height):
             time.sleep(.1)
             assert ro(app)['clipboard_bytes']==len('Alpha **bravo** 中文 👩‍💻.'.encode())
             clear_selection(app)
-            press(app,x,y);time.sleep(.66);press(app,x+80,y);time.sleep(.08)
+            press(app,x,y);time.sleep(.74);press(app,x+80,y);time.sleep(.08)
             press(app,x+80,y,False,cancelled=True);time.sleep(.08)
             assert not ro(app)['selected'] and not ro(app)['menu']
             assert ro(app)['cached_hits']==0
@@ -162,7 +194,8 @@ def rich_and_lifecycle():
             db.execute("UPDATE chat_messages SET output_text=?,reasoning_text='Reason **first**.',metadata_json=? WHERE id='a'",(text,json.dumps({'reasoning_observed':True,'reasoning_duration_ms':1300})))
             db.execute("INSERT INTO app_settings VALUES('reasoning_display','\"always\"',1)")
             db.execute("INSERT INTO chat_sessions(id,title,status,created_at,updated_at,last_message_at) VALUES('archive','Archive fixture','archived',1,1,1)")
-            for n,role,body in [(1,'user','Archived question'),(2,'assistant','Archived answer')]:
+            archived_question='Archived question 😀❤️'
+            for n,role,body in [(1,'user',archived_question),(2,'assistant','Archived answer')]:
                 db.execute("INSERT INTO chat_messages(id,session_id,seq,role,status,message_type,created_at,updated_at,output_text) VALUES(?,'archive',?,?,'complete','text',1,1,?)",('arc'+str(n),n,role,body))
         app=ui.Native(BINARY,folder,official_adapter=False)
         try:
@@ -172,7 +205,7 @@ def rich_and_lifecycle():
             screenshot(app,'rich-link-selection');clear_selection(app)
             app.tap(x,y);ui.wait_for(lambda:app.diag()['modal'])
             screenshot(app,'link-single-open');app.tap(889,222);ui.wait_for(lambda:not app.diag()['modal'])
-            b=reveal(app,'a:reasoning');app.long_press(b[0]+14,b[1]+14,.66)
+            b=reveal(app,'a:reasoning');app.long_press(b[0]+14,b[1]+14,.74)
             m=ro(app)['menu_bounds'];app.tap(m[0]+45,m[1]+25);m=ro(app)['menu_bounds'];app.tap(m[0]+140,m[1]+25)
             assert ro(app)['clipboard_bytes']==len('Reason first.'.encode())
             screenshot(app,'reasoning-selection')
@@ -183,7 +216,14 @@ def rich_and_lifecycle():
             assert not app.diag()['modal'] and not ro(app)['link_pending']
             app.open_settings();app.setting('archives');bounds_tap(app,app.diag()['archive_views']['archive'])
             ui.wait_for(lambda:app.diag()['view']=='archive_chat')
-            b=reveal(app,'arc2');app.long_press(b[0]+14,b[1]+14,.66)
+            question=next(r for r in ro(app)['regions'] if r['key']=='page:archive_chat')
+            b=question['parts'][-1]
+            app.long_press(b[0]+14,b[1]+14,.74)
+            m=ro(app)['menu_bounds'];app.tap(m[0]+45,m[1]+25)
+            m=ro(app)['menu_bounds'];app.tap(m[0]+140,m[1]+25)
+            assert ro(app)['clipboard_bytes']==len(('Archive fixture\n'+archived_question).encode())
+            clear_selection(app)
+            b=reveal(app,'arc2');app.long_press(b[0]+14,b[1]+14,.74)
             assert ro(app)['selected'] and not editor(app)['active']
             screenshot(app,'archive-selection')
             assert not app.diag()['message_interactions']['actions']
@@ -203,7 +243,7 @@ def streaming_selection():
             Stream.commands.put(('text','Alpha bravo'));ui.wait_for(lambda:app.diag()['output_length']==11)
             ui.wait_for(lambda:any(r['length']==11 for r in ro(app)['regions']))
             region=next(r for r in ro(app)['regions'] if r['length']==11);b=region['parts'][0]
-            app.long_press(b[0]+14,b[1]+14,.66);ui.wait_for(lambda:ro(app)['selected'])
+            app.long_press(b[0]+14,b[1]+14,.74);ui.wait_for(lambda:ro(app)['selected'])
             snapshot=ro(app)['active'];Stream.commands.put(('text','\n\n'+'\n\n'.join('More streamed paragraph '+str(n) for n in range(8))))
             ui.wait_for(lambda:app.diag()['output_length']>11);time.sleep(.2)
             assert ro(app)['active']==snapshot and next(r for r in ro(app)['regions'] if r['id']==snapshot)['length']==11
@@ -217,6 +257,8 @@ def streaming_selection():
         finally:Stream.commands.put(('cut',''));app.close();server.shutdown()
 
 if __name__=='__main__':
+    for size in [(960,266),(640,260),(568,1210)]:reopen_after_message_copy(*size)
+    print('Message menu copy restores the keyboard entry in all three layouts',flush=True)
     for size in [(960,266),(640,360),(568,1210)]:run(*size)
     rich_and_lifecycle()
     streaming_selection()

@@ -21,6 +21,7 @@ void pinBridge() {
 class Rescue : public JQBaseObject {
   std::unique_ptr<penchat::rescue::Service> service_;
   std::string workspace_,data_,id_;
+  std::string loadStep_;
   void *runtime_=nullptr;
   JSValue launcher_=JS_UNDEFINED;
   JSContext *context_=nullptr;
@@ -45,15 +46,20 @@ public:
   }
   void loadRuntime(JQFunctionInfo &info) {
     try {
+      loadStep_ = "package_metadata";
       if(!JS_IsUndefined(launcher_)){info.GetReturnValue().Set(JS_DupValue(context_,launcher_));return;}
       const auto env=service_->bootstrap();if(!env.value("compatible",false))throw std::runtime_error("当前安装包与设备不匹配，或原生主程序不可用，请使用版本回退");
       const auto payload=env.at("payload");const auto name=payload.value("runtime",std::string());
       if(name.compare(0,15,"assets/runtime/")!=0||name.find("..")!=std::string::npos||name.find('\\')!=std::string::npos)throw std::runtime_error("Invalid runtime path");
       const auto path=penchat::join(workspace_,name);std::atomic<bool> cancel{false};
+      loadStep_ = "runtime_integrity";
       if(penchat::updates::fileHash(path,cancel)!=payload.value("runtime_sha256",std::string()))throw std::runtime_error("原生运行时校验失败");
+      loadStep_ = "runtime_elf";
       penchat::rescue::verifyElf(path,env.at("platform"));
+      loadStep_ = "runtime_dependencies";
       runtime_=dlopen(path.c_str(),RTLD_NOW|RTLD_LOCAL|RTLD_NODELETE);
       if(!runtime_)throw std::runtime_error("原生运行时依赖无法加载");
+      loadStep_ = "runtime_factory";
       auto create=reinterpret_cast<JSValue(*)(JSContext*)>(dlsym(runtime_,"penchat_create_runtime_v1"));
       if(!create)throw std::runtime_error("原生运行时工厂接口不匹配");
       launcher_=create(context_);if(JS_IsException(launcher_)){launcher_=JS_UNDEFINED;JS_FreeValue(context_,JS_GetException(context_));throw std::runtime_error("原生运行时创建失败");}
@@ -69,6 +75,7 @@ public:
   void report(JQFunctionInfo &info) {
     try {
       const auto p=info.toParamsHolder();auto args=penchat::Json::parse(p[0].dump(),nullptr,false);if(!args.is_object())args=penchat::Json::object();
+      if(args.value("code",std::string())=="module")args["runtime_load_step"]=loadStep_;
       service_->report(args,args.value("retry",false));info.GetReturnValue().Set(true);
     }catch(const std::exception &e){info.GetReturnValue().ThrowTypeError(e.what());}
   }

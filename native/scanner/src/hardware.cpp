@@ -153,19 +153,18 @@ Json scanLeaseSnapshot() {
     require(j["gpio_direction"]=="out\n","S6 scan light not configured");
     require(j["gpio_value"]=="0\n" || j["gpio_value"]=="1\n","S6 scan light state unavailable");
   } else if(profile.capture.nodes==NodePolicy::RkIspPaths) {
+    // Opening another virtual ISP node while CaptureFrame starts can invert
+    // the kernel media-graph and hardware locks. Save process/GPIO ownership
+    // first, then query formats only after the stock capture group has exited.
     j["video_formats"]=Json::array();
-    for(const auto &v:profile.capture.candidates) {
-      auto saved=savedVideo(v.first,v.second.c_str());if(!saved.is_null())j["video_formats"].push_back(saved);
-    }
-    require(!j["video_formats"].empty(),"MELON ISP capture unavailable");
     const auto gpio="/sys/class/gpio/gpio"+std::to_string(profile.gpio);
     j["gpio_export_marker"]="/tmp/penchat-scan-gpio-" PENCHAT_APP_ID "-"+std::to_string(getpid())+"-"+
       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     j["gpio_number"]=profile.gpio;j["gpio_existed"]=access(gpio.c_str(),F_OK)==0;
     if(j["gpio_existed"].get<bool>()) {
       j["gpio_value"]=read(gpio+"/value");j["gpio_direction"]=read(gpio+"/direction");
-      require(j["gpio_direction"]=="out\n","MELON scan GPIO is not an output");
-      require(j["gpio_value"]=="0\n" || j["gpio_value"]=="1\n","MELON scan GPIO state unavailable");
+      require(j["gpio_direction"]=="out\n","scan GPIO is not an output");
+      require(j["gpio_value"]=="0\n" || j["gpio_value"]=="1\n","scan GPIO state unavailable");
     }
   } else {
     auto saved=savedVideo(profile.videoNode);require(!saved.is_null(),"system capture preparing");
@@ -173,6 +172,18 @@ Json scanLeaseSnapshot() {
   }
   if(profile.light==ScanLight::LedClass)j["led_brightness"]=read(profile.ledBrightness);
   return j;
+}
+void snapshotReservedScanFormats(Json &lease) {
+  const auto profile=configured(detectedScanProfile());
+  require(profile.capture.nodes==NodePolicy::RkIspPaths&&lease.value("profile",std::string())==profile.id,
+          "scan ISP identity changed during handoff");
+  auto formats=Json::array();
+  for(const auto &candidate:profile.capture.candidates) {
+    auto saved=savedVideo(candidate.first,candidate.second.c_str());
+    if(!saved.is_null())formats.push_back(std::move(saved));
+  }
+  require(!formats.empty(),"scan ISP capture unavailable");
+  lease["video_formats"]=std::move(formats);
 }
 void setScanLight(const CaptureProfile &profile, const std::string &gpioExportMarker, bool on) {
   // GPIO ownership differs by board. Never export Y07 driver-owned pins.

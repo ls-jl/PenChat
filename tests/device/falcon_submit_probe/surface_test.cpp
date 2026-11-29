@@ -1,4 +1,6 @@
 #include "composite.hpp"
+#include "../../../native/launcher/src/Y08Pattern.hpp"
+#include <atomic>
 #include <cassert>
 #include <dlfcn.h>
 #include <iostream>
@@ -47,6 +49,35 @@ int main(int argc,char** argv) {
   waitFor([&]{core.focus(true);return pixel()==0xffabcdef;}); // redraw without new LVGL flush
   kill(child,SIGKILL);waitFor([&]{return !core.stats().running;});core.stop();
   assert(core.stats().originalRestored&&__atomic_load_n(slot.address,__ATOMIC_SEQ_CST)==slot.original);
-  reapClient(child);dlclose(lib);
+  reapClient(child);
+  const auto chart=penchat::y08Pattern(13,7);
+  assert(chart.front()==0xffff0000 && chart[12]==0xff00ff00);
+  assert(chart[78]==0xff0000ff && chart.back()==0xffffff00);
+
+  // Direct transport uses the same lease and output slots, with no system input.
+  std::atomic<unsigned> nativePixel{0}, posted{0};
+  std::atomic<bool> busy{false}, entered{false};
+  for (int mount=0; mount<2; ++mount) {
+    nativePixel=0;posted=0;busy=true;entered=false;
+    core.startDirect(13,7,[&](int sock,int shm){child=spawnClient(argv[2],sock,shm);return child;},
+      [&](const std::uint8_t *pixels,int w,int h){
+        assert(w==13&&h==7);
+        entered=true;
+        while(busy)usleep(1000);
+        unsigned value=0;std::memcpy(&value,pixels,4);nativePixel=value;++posted;return true;
+      });
+    usleep(35000);assert(!posted&&core.stats().systemFrames==0); // Fresh mount waits for its own lease.
+    core.focus(true);
+    waitFor([&]{return entered.load();});
+    usleep(550000); // Child hides and publishes again during an in-flight post.
+    assert(!posted);
+    busy=false;
+    waitFor([&]{core.focus(true);return nativePixel==0xffabcdef;});
+    assert(core.stats().systemFrames==0 && core.stats().originalRestored);
+    const auto idle=posted.load();
+    usleep(100000);assert(posted==idle);
+    kill(child,SIGKILL);core.stop();reapClient(child);
+  }
+  dlclose(lib);
   std::cout<<"PRODUCTION_SURFACE_SYSTEM_OVERLAY_ALPHA_HIDE_RESUME_IDLE_AND_DISCONNECT_OK\n";
 }

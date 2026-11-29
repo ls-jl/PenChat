@@ -140,10 +140,12 @@ GitHub 仓库已有 [Falcon/JQ 启动桥所需的头文件和源码](native/vend
 
 ```bash
 sudo apt install build-essential git cmake meson ninja-build pkg-config \
-  libsqlite3-dev libssl-dev zlib1g-dev
+  libsqlite3-dev libssl-dev zlib1g-dev librsvg2-bin
 python3 --version
 bash scripts/build-lvgl.sh host
 ```
+
+彩色 Emoji 资源由 `scripts/stage-emoji.py` 从锁定的 Unicode Emoji 16.0 和 Noto Emoji 源构建。旗帜在构建机用 `rsvg-convert` 离线栅格化。设备安装包使用同一份静态资源，相关许可证随资源一起打包。
 
 用 `python3` 运行完整构建脚本时，确保系统提供 Python 3.12。上面的命令构建主机版 LVGL 和相关原生测试。LVGL、渲染库和 [libdrm 2.4.124](https://dri.freedesktop.org/libdrm/) 等公开源由脚本按 [依赖锁](native/lvgl-app/dependencies.lock.json) 下载并校验，放入 `.deps/`。需要自选 DRM 头文件时，可在首次配置前把 `LIBDRM_DIR` 指向包含 `xf86drm.h` 和 `include/drm/drm.h` 的 libdrm 源码树。完整的 `npm run build:host` 还会构建扫描器，因此也需要下表中的 RK 扫描资源包和其中的主机 OpenCV。
 

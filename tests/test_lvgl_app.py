@@ -144,6 +144,29 @@ class Native:
             self.long_press(x,y,.58)
             wait_for(lambda:self.diag()['editor']['layout_menu'])
             state=self.diag()['editor']
+        if state['layout_menu'] and (key in ('official','emoji-open') or key.startswith('layout:')):
+            for _ in range(6):
+                x1,y1,x2,y2=state['actions'][key]
+                left,top,right,bottom=state['layout_popup']
+                if top<=y1 and y2<=bottom:
+                    break
+                x=(left+right)//2
+                start,end=bottom-18,top+18
+                if y1<top:
+                    start,end=end,start
+                space=state['coordinate_space']
+                if space['scaled']:
+                    x=round(x*space['native_width']/space['width'])
+                    start=round(start*space['native_height']/space['height'])
+                    end=round(end*space['native_height']/space['height'])
+                for step in range(11):
+                    self.send('touch',x=x,y=start+(end-start)*step//10,pressed=True)
+                    time.sleep(.025)
+                self.send('touch',x=x,y=end,pressed=False)
+                time.sleep(.2)
+                state=self.diag()['editor']
+            else:
+                raise AssertionError('Keyboard layout menu item is unreachable: '+key)
         x1,y1,x2,y2=state['actions'][key]
         x,y=(x1+x2)//2,(y1+y2)//2;space=state['coordinate_space']
         if space['scaled']:

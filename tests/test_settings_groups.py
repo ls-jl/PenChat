@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The same 27 settings form four measured sections in all layout classes."""
+"""The same 30 settings form four measured sections in all layout classes."""
 import json,pathlib,sqlite3,tempfile,time
 import test_lvgl_app as ui
 from test_reasoning_ui import seed
@@ -8,7 +8,7 @@ from provider_ui import capture
 from choice_ui import select,dismiss
 ui.port=1
 OUT=ui.ROOT/'.work/settings-groups';OUT.mkdir(parents=True,exist_ok=True)
-GROUPS=[('models',['models']),('tools',['web_policy']),
+GROUPS=[('models',['models']),('tools',['web_policy','plot_enabled','chat_memory','image_generation']),
  ('chat',['presets','reasoning','auto_title','title_model','auto_context','compression_threshold',
           'image_auto_send','history_time','message_edit','retry_archive_prompt','archives','pull_sensitivity','composer_shortcut']),
  ('app',['theme','refresh_rate','ui_scale','font_size','keyboard','transfer','persistent_exports','http_idle','backup_restore','update','feedback','about'])]
@@ -16,7 +16,7 @@ FULL={'models','web_policy','composer_shortcut','feedback','about'}
 
 def geometry(a,w,h):
     s=a.diag()['settings'];rows=s['rows'];groups=s['groups']
-    assert set(rows)=={k for _,items in GROUPS for k in items} and len(rows)==27
+    assert set(rows)=={k for _,items in GROUPS for k in items} and len(rows)==30
     assert [g['id'] for g in groups]==[g for g,_ in GROUPS]
     full_width=w-(32 if h>w else 118);wide=w>=3*h
     previous=None
@@ -79,4 +79,4 @@ for w,h in [(960,266),(640,260),(568,1210)]:
                 assert json.loads(db.execute("select value_json from app_settings where key='reasoning_display'").fetchone()[0])=='during'
         finally:a.close()
         print('Four settings groups passed:',w,h,flush=True)
-print('FOUR_GROUPS_27_CONTROLS_GEOMETRY_REACHABILITY_SCROLL_AND_PERSISTENCE_OK')
+print('FOUR_GROUPS_30_CONTROLS_GEOMETRY_REACHABILITY_SCROLL_AND_PERSISTENCE_OK')

@@ -1,3 +1,4 @@
+#include "emoji.hpp"
 #include "app.hpp"
 #include <algorithm>
 namespace penchat {
@@ -73,7 +74,7 @@ int App::chatComposerHeight() const {
   const auto textFont=font(uiMetrics_.fontSize(UiFont::Composer));
   const int base=geometry.composerHeight();
   const bool editing=editor_.active&&editorInPlace()&&editorInlineChat_;
-  const auto &text=editing?editor_.text:draft_;
+  const auto text=emojiEditorText(editing?editor_.text:draft_);
   if(!editing&&text.empty())return base;
   if(!geometry.portrait()) {
     const bool gauge=sessionPreferences_.value("gauge",!effortMemory_.empty());
@@ -219,7 +220,7 @@ void App::editorAttachTarget() {
   }
   lv_obj_set_pos(editorText_,x,y);lv_obj_set_size(editorText_,std::max(uiMetrics_.dp(44),int(lv_obj_get_width(editorTarget_))-2*x),h);
   lv_textarea_set_password_mode(editorText_,editor_.secret&&!editor_.reveal);
-  if(editor_.text!=lv_textarea_get_text(editorText_))lv_textarea_set_text(editorText_,editor_.text.c_str());
+  if(emojiEditorText(editor_.text)!=lv_textarea_get_text(editorText_))lv_textarea_set_text(editorText_,emojiEditorText(editor_.text).c_str());
   lv_textarea_set_cursor_pos(editorText_,editor_.cursor);
   if(editorFollowCursor_&&chat) {
     // Resizing is immediate; do not leave a cursor-scroll animation that the

@@ -25,7 +25,7 @@ class Surface final : public camera::DisplaySurface {
   std::vector<std::uint8_t> native_;
   std::thread worker_;
   std::atomic<bool> quit_{false};
-  bool visible_ = false;
+  bool visible_ = false, direct_ = false;
   unsigned revision_ = 0;
   int refreshRate_ = 30;
   std::string error_;
@@ -89,12 +89,14 @@ class Surface final : public camera::DisplaySurface {
           Packet p; p.type = Wire::Visibility; p.value = visible_ ? 1 : 0; send(p); announced = visible_;
         }
         const int slot = free[0] ? 0 : free[1] ? 1 : -1;
-        if (!focused || !visible_ || !revision_ || held < 0 || slot < 0 ||
+        if (!focused || !visible_ || !revision_ || (!direct_ && held < 0) || slot < 0 ||
             (sentRevision == revision_ && sentSystem == systemSequence && sentEpoch == epoch) ||
             !pacing.due(now, refreshRate_)) continue;
         const auto start = std::chrono::steady_clock::now();
         // Falcon's premultiplied system pixels are on top (including its hole).
-        blendOver(system_ + held * geometry_.slotBytes, native_.data(), output_ + slot * geometry_.slotBytes, geometry_.bytes / 4);
+        auto *output = output_ + slot * geometry_.slotBytes;
+        if (direct_) std::memcpy(output, native_.data(), geometry_.bytes);
+        else blendOver(system_ + held * geometry_.slotBytes, native_.data(), output, geometry_.bytes / 4);
         const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
         Packet frame; frame.type = Wire::Output; frame.index = slot; frame.sequence = ++outputSequence;
         if (!frame.sequence) throw std::runtime_error("Compositor sequence exhausted");
@@ -115,15 +117,19 @@ public:
       pollfd wait{socket_, POLLIN, 0}; Packet hello;
       if (socket_ < 0 || shared_ < 0 || poll(&wait, 1, 3000) <= 0 || receivePacket(socket_, hello) != 1 || hello.type != Wire::Hello)
         throw std::runtime_error("CVI compositor is unavailable");
+      direct_ = hello.value3 == 1;
+      if (hello.value3 > 1) throw std::runtime_error("Invalid compositor presentation mode");
       geometry_ = Geometry::make(g.width, g.height, sysconf(_SC_PAGESIZE));
       struct stat st{};
       if (hello.value != unsigned(g.width) || hello.aux != unsigned(g.height) || hello.value2 != geometry_.slotBytes ||
           fstat(shared_, &st) || std::uint64_t(st.st_size) != geometry_.total)
         throw std::runtime_error("CVI compositor geometry mismatch");
-      auto* map = mmap(nullptr, 2 * geometry_.slotBytes, PROT_READ, MAP_SHARED, shared_, 0);
-      if (map == MAP_FAILED) throw std::runtime_error("Cannot map compositor system frames");
-      system_ = static_cast<const std::uint8_t*>(map);
-      map = mmap(nullptr, 2 * geometry_.slotBytes, PROT_READ | PROT_WRITE, MAP_SHARED, shared_, 2 * geometry_.slotBytes);
+      if (!direct_) {
+        auto *map = mmap(nullptr, 2 * geometry_.slotBytes, PROT_READ, MAP_SHARED, shared_, 0);
+        if (map == MAP_FAILED) throw std::runtime_error("Cannot map compositor system frames");
+        system_ = static_cast<const std::uint8_t*>(map);
+      }
+      auto *map = mmap(nullptr, 2 * geometry_.slotBytes, PROT_READ | PROT_WRITE, MAP_SHARED, shared_, 2 * geometry_.slotBytes);
       if (map == MAP_FAILED) throw std::runtime_error("Cannot map compositor output frames");
       output_ = static_cast<std::uint8_t*>(map);
       native_.resize(geometry_.bytes);

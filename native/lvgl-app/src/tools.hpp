@@ -1,12 +1,13 @@
 #pragma once
-#include "common.hpp"
+#include "network.hpp"
 namespace penchat {
 bool webEnabled(const Json &preferences, const Json &settings);
 Json webToolDefinitions();
 Json wireToolDefinitions(const Json &model);
 void validateToolModel(const Json &model);
+bool chatToolsEnabled(const Json &model);
 void streamToolChat(Json model, Json input, std::atomic<bool> &cancel, Events &events,
-                    int generation, std::function<Json(const Json &)> compact = {});
+                    int generation, std::function<Json(const Json &)> compact = {}, ChatToolServices services = {});
 void streamModelRound(const Json &model, Json input, std::atomic<bool> &cancel, Events &events,
                       int generation);
 // Every call is executed outside LVGL. One caller per instance.

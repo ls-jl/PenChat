@@ -1,12 +1,16 @@
 #include "Rescue.hpp"
 #include "../../native/launcher/src/RuntimeIdentity.hpp"
 #include <cassert>
+#include <cerrno>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <sys/stat.h>
 #include <unistd.h>
 int main(){
-  char folder[]="/tmp/penchat-rescue-XXXXXX";assert(mkdtemp(folder));std::string root=folder;
+  const char *tempDirectory=std::getenv("TMPDIR");
+  auto folder=std::string(tempDirectory?tempDirectory:"/tmp")+"/penchat-rescue-XXXXXX";
+  assert(mkdtemp(&folder[0]));const auto root=folder;
   auto write=[](const std::string &path,const std::string &value){std::ofstream out(path,std::ios::binary);out<<value;};
   write(root+"/model","RK3562 Y07");write(root+"/screen",R"({"screen":{"width":568,"height":1210,"direction":180}})");
   auto e=penchat::rescue::environment(root,root+"/model",root+"/screen");assert(e["platform"]=="rk3562"&&!e["compatible"].get<bool>()&&e["screen"]["width"]==568);
@@ -25,6 +29,62 @@ int main(){
   e=penchat::rescue::environment(root,root+"/model",root+"/screen");assert(e["failure"]=="native_elf");
   write(root+"/assets/bin/penchat-lvgl",elf);
   e=penchat::rescue::environment(root,root+"/model",root+"/screen");assert(e["compatible"].get<bool>()==(sizeof(void*)==8));
+  // A missing model cannot hide the other independently readable property.
+  const auto primary=root+"/primary", fallback=root+"/fallback";
+  assert(mkdir(primary.c_str(),0700)==0 && mkdir(fallback.c_str(),0700)==0);
+  const auto probe=[&](){return penchat::rescue::environment(root,primary+"/model",root+"/screen",fallback);};
+  const char rkList[]="vendor,p5\0rockchip,rk3562\0";
+  write(primary+"/compatible",std::string(rkList,sizeof(rkList)-1));
+  auto rk=probe();
+  assert(rk["compatible"]==true && rk["device_tree"]["source"]=="proc");
+  assert(rk["device_tree"]["proc"]["model"]["errno"]==ENOENT);
+
+  write(primary+"/compatible",std::string(4097,'z'));
+  write(fallback+"/compatible",std::string(rkList,sizeof(rkList)-1));
+  rk=probe();
+  assert(rk["compatible"]==true && rk["device_tree"]["source"]=="sysfs");
+  assert(rk["device_tree"]["proc"]["compatible"]["status"]=="too_large");
+  assert(rk["device_tree"]["sysfs"]["compatible"]["values"]==
+    penchat::Json::array({"vendor,p5","rockchip,rk3562"}));
+
+  const char p5List[]="rockchip,rk3566-almond-v2\0rockchip,rk3566\0";
+  write(primary+"/compatible",std::string(p5List,sizeof(p5List)-1));
+  write(primary+"/model","Rockchip RK3566 Youdao Almond V2 Board");
+  write(fallback+"/compatible",std::string(p5List,sizeof(p5List)-1));
+  auto p5=probe();
+  assert(p5["compatible"]==true && p5["platform"]=="rk3562" && p5["soc"]=="rk3566");
+  assert(p5["device_tree"]["source"]=="proc" && p5["device_tree"]["sysfs"]["model"]["status"]=="open_failed");
+  assert(p5["device_tree"]["sysfs"]["compatible"]["status"]=="read");
+  write(primary+"/compatible","rockchip,rk3588s");
+  write(fallback+"/compatible","rockchip,rk3588s");
+  auto newer=probe();
+  assert(newer["compatible"]==true && newer["soc"]=="rk3588s");
+  write(primary+"/compatible","rockchip,reference-board");
+  write(primary+"/model","Rockchip Reference Board");
+  unlink((fallback+"/compatible").c_str());
+  auto familyOnly=probe();
+  assert(familyOnly["compatible"]==true && familyOnly["soc"]=="");
+  write(primary+"/compatible","unrelated,rockchip");
+  write(primary+"/model","Vendor RK35660 Fake");
+  assert(probe()["failure"]=="unsupported_hardware");
+  write(primary+"/compatible","rockchip,rk3399");
+  write(primary+"/model","Rockchip RK3399 Reference Board");
+  write(fallback+"/compatible","cvitek,cv1826");
+  auto ambiguous=probe();
+  assert(ambiguous["failure"]=="unsupported_hardware" && ambiguous["hardware_family"]=="ambiguous");
+  assert(ambiguous["device_tree"]["source"]=="conflict");
+
+  write(primary+"/model","P5 MBE0123456789");
+  write(primary+"/compatible",std::string(2,'\0'));
+  write(fallback+"/compatible","vendor,p5-unknown");
+  auto unknown=probe();
+  assert(unknown["failure"]=="unsupported_hardware" && unknown["device_tree"]["source"]=="none");
+  assert(unknown["device_tree"]["proc"]["model"]["values"]==penchat::Json::array({"P5 [redacted]"}));
+  assert(unknown["device_tree"]["proc"]["compatible"]["status"]=="empty");
+  assert(unknown["device_tree"]["sysfs"]["compatible"]["values"]==penchat::Json::array({"vendor,p5-unknown"}));
+  for(const auto &dir:{primary,fallback}) {
+    unlink((dir+"/model").c_str());unlink((dir+"/compatible").c_str());rmdir(dir.c_str());
+  }
   elf[4]=1;elf[18]=40;write(root+"/assets/bin/penchat-lvgl",elf);
   e=penchat::rescue::environment(root,root+"/model",root+"/screen");assert(!e["compatible"].get<bool>());
   write(root+"/assets/rescue/payload.json",R"({"platform":7})");

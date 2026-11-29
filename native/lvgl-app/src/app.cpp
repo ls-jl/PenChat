@@ -1,5 +1,8 @@
+#include "chat_memory.hpp"
+#include "emoji.hpp"
 #include "attachment_layout.hpp"
 #include "app.hpp"
+#include "../../rescue/FieldEvent.hpp"
 #include "back_geometry.hpp"
 #include "surface_motion.hpp"
 #include "refresh_settings.hpp"
@@ -22,6 +25,7 @@
 #include <dirent.h>
 #include <iostream>
 #include <sys/stat.h>
+#include <tuple>
 #include <unistd.h>
 namespace penchat {
 namespace {
@@ -60,10 +64,7 @@ bool retryableStatus(const std::string &status) {
 bool hasText(const std::string &text) {
   return hasChatText(text);
 }
-std::string basename(const std::string &p) {
-  auto slash = p.rfind('/');
-  return p.substr(slash == std::string::npos ? 0 : slash + 1);
-}
+
 } // namespace
 App::App(Database &db, Bridge &bridge, Display &display, Input &input,
          const Screen &s, std::string workspace, std::string dataDir,
@@ -74,7 +75,7 @@ App::App(Database &db, Bridge &bridge, Display &display, Input &input,
       scanner_(events_, workspace, dataDir),
       rich_(fontPath, resources,
             join(workspace, "assets/fonts/DejaVuSans.ttf"), uiMetrics_),
-      workspace_(std::move(workspace)), dataDir_(std::move(dataDir)) {
+      workspace_(std::move(workspace)), dataDir_(std::move(dataDir)), plotFontPath_(fontPath) {
   editorMultiLineAllowed_=camera::deviceCapabilities().multiLineOcr;
 #ifndef PENCHAT_NATIVE_DEVICE
   if(const char *test=std::getenv("PENCHAT_TEST_SINGLE_LINE_OCR"))editorMultiLineAllowed_=std::string(test)!="1";
@@ -315,6 +316,7 @@ lv_obj_t *App::imageWidget(lv_obj_t *parent) {
             self->imageRequests_.end());
         self->placeholders_.erase(object);
         self->chatPhotos_.erase(object);
+        self->generatedPreviews_.erase(object);
         auto texture = self->textures_.find(object);
         if (texture != self->textures_.end()) {
           lv_image_cache_drop(&texture->second->descriptor);
@@ -711,6 +713,7 @@ bool App::chatTouch(int x, int y, bool pressed) {
   return pressed && pullCandidate_ && !began;
 }
 void App::clear() {
+  clearAlbumTiles();albumGrid_=nullptr;
   if(modal_)lv_obj_delete(modal_);
   stopOfficialReaderGlide();
   chatBottomState_.pause();
@@ -836,6 +839,9 @@ void App::build() {
     chat();
   else if (view_ == "settings")
     settingsPage();
+  else if(view_=="chat_memory")chatMemoryPage();
+  else if(view_=="image_generation")imageGenerationPage();
+  else if(view_=="image_models")imageModelPickerPage();
   else if (view_ == "ui_scale")
     uiScalePage();
   else if (view_ == "font_size")
@@ -950,6 +956,7 @@ void App::build() {
   }
   builtView_ = view_;
   chatLayout_ = false;
+  if(view_=="album")paintAlbum();
   syncScanner();
   if (view_=="archive_chat" || (view_=="transfer" && transferScreen_.compare(0,7,"format_")==0))paintVisible();
   if (editorRoot_) {editorViewport();editorSyncText();lv_obj_move_foreground(editorRoot_);if(attachments_&&popupKind_=="attachments")lv_obj_move_foreground(attachments_);}
@@ -966,6 +973,12 @@ void App::show(const std::string &view) {
   if (view != view_) composerShortcut_.reset();
   if ((view_ == "web_source" || view_ == "web_details") && view != "web_source")
     cancelWebReader();
+  if(view_=="image_models"&&view!=view_)cancelImageModelFetch();
+  if(view_=="album"&&view!=view_) {
+    albumCancel_=true;
+    albumLoaded_=albumIndexFailed_=false;
+    albumItems_.clear();
+  }
   if (view_ == "feedback" && view != view_ && feedback_) feedback_->request("keys.cancel");
   if (view_ == "session_info" && view != view_) {
     ++sessionInfoGeneration_; sessionInfoPending_ = false;
@@ -1010,7 +1023,7 @@ void App::show(const std::string &view) {
     modelCancel_ = true;
   }
   if (view_ == "camera" && view != "camera")
-    camera_.stop();
+    stopCamera();
   const bool leavingScan=view_=="scan" && view=="chat";
   view_ = view;
   notice_.clear();
@@ -1023,14 +1036,13 @@ void App::show(const std::string &view) {
     lv_obj_move_foreground(screenObj_);slideSurfaceIn(screenObj_,screen_.width,0);
   }
   if(settingsLeave)settingsLeave->show(screen_.width,0);
-  if (view_ == "camera" && visible_)
-    whenScannerReleased([this] {
-      if (view_ == "camera" && visible_ && !keyboard_)
-        startCamera();
-    });
+  if(view_=="camera"&&visible_)startCamera();
 }
 void App::error(const std::string &m) {
   diagnosticRecord("ui", "error");
+#ifdef PENCHAT_CVI_PLATFORM
+  bridge_.send("field.error",{{"operation","ui_error"}});
+#endif
   notice_ = m;
   if (status_)
     lv_label_set_text(status_, m.c_str());
@@ -1063,6 +1075,8 @@ void App::modal(const std::string &title, const std::string &text) {
         auto app=static_cast<App *>(lv_event_get_user_data(e));
         if(app->modal_!=lv_event_get_target_obj(e))return;
         app->modal_=nullptr;app->modalButtons_.clear();app->modalScroll_=nullptr;
+        if(app->imageApprovalModal_==lv_event_get_target_obj(e))app->imageApprovalModal_=nullptr;
+        app->chatToolConfirmation_=nullptr;
         if(app->chatControls_)lv_obj_set_hidden(app->chatControls_,false);
         app->updateChatControls(true);
       },
@@ -1170,7 +1184,7 @@ void App::rebuildChatControls() {
         },
         8192, "ZhCNPreferred", {}, true, false, false, true);
   };
-  const auto &preview = draft_;
+  const auto preview = emojiEditorText(draft_);
   composer_ = button(
       chatControls_, preview.empty() ? "询问 " PENCHAT_NAME : preview, entryLeft, c.initialTop,
       composerWidth - entryLeft - geometry.composerEntryRight(gauge), c.control,
@@ -1448,7 +1462,8 @@ void App::newChat(bool inherit) {
   if (!warning.empty()) modal("默认预设已部分应用", warning);
 }
 void App::richMessage(lv_obj_t *parent, const std::string &text, int width,
-                      bool subdued, const std::string &context) {
+                      bool subdued, const std::string &context,
+                      const std::string &displayedImage) {
   readBegin(parent,context);
   // Block margins are collapsed explicitly; the flex container adds no gap.
   lv_obj_set_style_pad_row(parent, 0, 0);
@@ -1516,6 +1531,10 @@ void App::richMessage(lv_obj_t *parent, const std::string &text, int width,
         part.runs.push_back(r);
         continue;
       }
+      if (!displayedImage.empty() && r.link == displayedImage) {
+        split = true;
+        continue;
+      }
       if (context == "release-note") {
         auto caption = r;caption.style &= ~Image;caption.text = "[图片省略]";caption.link.clear();part.runs.push_back(std::move(caption));continue;
       }
@@ -1539,9 +1558,15 @@ void App::richMessage(lv_obj_t *parent, const std::string &text, int width,
           auto h = box(parent, 0, 0, width, imageHeight,
                        theme::palette().background);
           lv_obj_set_scrollable(h, false);
-          image(
-              h, path, 0, 0, width, imageHeight,
-              [this, path] { requestImageViewer(path); }, false, true);
+          const auto assetKind=asset.value("kind",std::string());
+          const auto plot=assetKind=="plot"?asset.value("plot",Json()):Json();
+          image(h, path, 0, 0, width, imageHeight,
+              [this,path,plot] {requestImageViewer(path,plot);},false,true);
+          if(assetKind=="plot"||assetKind=="generated") {
+            auto caption=label(parent,asset.value("title",r.text),0,0,width,UiFont::FormNote,theme::palette().muted);
+            lv_label_set_long_mode(caption,LV_LABEL_LONG_MODE_DOTS);
+            continue;
+          }
           auto caption=button(
               parent, r.text.empty() ? "图片来源" : r.text, 0, 0, width, uiMetrics_.dp(44),
               [this, asset] {
@@ -1578,6 +1603,103 @@ void App::richMessage(lv_obj_t *parent, const std::string &text, int width,
     else
       appendText(b);
   }
+}
+namespace {
+Json generatedReplyImage(const Json &metadata) {
+  const auto images = metadata.find("web_images");
+  if (images == metadata.end() || !images->is_array()) return Json::object();
+  for (const auto &asset : *images) {
+    const auto shape = stringValue(asset, "generated_shape");
+    if (stringValue(asset, "kind") == "generated" &&
+        (shape == "wide" || shape == "tall" || shape == "square") &&
+        !stringValue(asset, "path").empty() && !stringValue(asset, "ref").empty())
+      return asset;
+  }
+  return Json::object();
+}
+}
+std::string App::renderGeneratedImage(lv_obj_t *parent, int width, const std::string &id,
+                                      const Json &asset) {
+  const bool current = view_ == "chat" && imageProgress_.message == id;
+  if (!current && asset.empty()) return {};
+  const auto &palette = theme::palette();
+  const bool failed = asset.empty() && (imageProgress_.phase == "failed" || imageProgress_.phase == "cancelled");
+  const auto *statusFont = font(uiMetrics_.fontSize(UiFont::FormNote));
+  const int statusHeight = statusFont->line_height + uiMetrics_.dp(8);
+  const int trackHeight = uiMetrics_.dp(3);
+  const int gap = uiMetrics_.dp(5);
+  const auto shape = asset.empty() ? imageProgress_.shape : asset.value("generated_shape", std::string());
+  const int horizontal = shape == "wide" ? 3 : shape == "tall" ? 2 : 1;
+  const int vertical = shape == "wide" ? 2 : shape == "tall" ? 3 : 1;
+  const auto geometry = layout();
+  const int safeHeight = screen_.height - geometry.chatReaderTop() - geometry.composerHeight() -
+      geometry.safeBottom() - statusHeight - trackHeight - uiMetrics_.dp(36);
+  const int imageHeight = failed ? 0 : std::max(1, std::min({safeHeight,
+      uiMetrics_.dp(geometry.portrait() ? 440 : 200), width * vertical / horizontal}));
+  const int imageWidth = std::max(1, std::min(width, imageHeight * horizontal / vertical));
+  // A short landscape reader still needs a legible media card and progress
+  // track. Fit narrow artwork at its own ratio inside that wider surface.
+  const int cardWidth = geometry.portrait() ? imageWidth :
+      std::min(width, std::max(imageWidth, uiMetrics_.dp(132)));
+  auto block = box(parent, 0, 0, width,
+      imageHeight + statusHeight + (failed ? 0 : gap + trackHeight), palette.background);
+  lv_obj_set_scrollable(block, false);
+  lv_obj_set_clickable(block, false);
+  const char *caption = failed ? (imageProgress_.phase == "cancelled" ? "已停止生成图片" : "图片生成失败")
+      : asset.empty() ? "正在生成图片" : "AI 生成图片";
+  lv_obj_t *card = nullptr, *segment = nullptr, *preview = nullptr;
+  if (!failed) {
+    card = box(block, 0, 0, cardWidth, imageHeight, palette.sidebar);
+    lv_obj_set_scrollable(card, false);
+    lv_obj_set_clickable(card, false);
+    lv_obj_set_style_radius(card, uiMetrics_.dp(14), 0);
+    lv_obj_set_style_clip_corner(card, true, 0);
+    lv_obj_set_style_border_width(card, uiMetrics_.dp(1), 0);
+    lv_obj_set_style_border_color(card, lv_color_hex(palette.border), 0);
+    const int markSize = std::max(1, std::min({uiMetrics_.dp(56), cardWidth, imageHeight}));
+    auto mark = icon(card, "album", 0, 0, markSize, markSize, {}, palette.sidebar, palette.muted);
+    lv_obj_center(mark);
+    if (current && !imageProgress_.revealed) {
+      auto track = box(block, 0, imageHeight + statusHeight + gap, cardWidth, trackHeight, palette.border);
+      lv_obj_set_scrollable(track, false);
+      lv_obj_set_clickable(track, false);
+      lv_obj_set_style_radius(track, LV_RADIUS_CIRCLE, 0);
+      lv_obj_set_style_clip_corner(track, true, 0);
+      segment = box(track, 0, 0, std::max(1, cardWidth / 4), trackHeight, palette.link);
+      lv_obj_set_scrollable(segment, false);
+      lv_obj_set_clickable(segment, false);
+      lv_obj_set_style_radius(segment, LV_RADIUS_CIRCLE, 0);
+    }
+    if (!asset.empty()) {
+      const auto path = asset.at("path").get<std::string>();
+      preview = imageWidget(card);
+      lv_obj_center(preview);
+      generatedPreviews_.insert(preview);
+      auto error = label(card, "", 0, 0, cardWidth, UiFont::FormHint, palette.muted);
+      lv_obj_set_style_text_align(error, LV_TEXT_ALIGN_CENTER, 0);
+      lv_obj_center(error);
+      placeholders_[preview] = error;
+      const auto key = images_.request(path, imageWidth, imageHeight, true);
+      imageRequests_.push_back({preview, key});
+      lv_obj_set_clickable(card, true);
+      onClick(card, [this, path] { requestImageViewer(path); });
+    }
+  }
+  auto status = label(block, caption, 0, imageHeight + uiMetrics_.dp(4), width,
+                      UiFont::FormNote, failed ? palette.danger : palette.muted);
+  lv_label_set_long_mode(status, LV_LABEL_LONG_MODE_DOTS);
+  lv_obj_set_height(status, statusFont->line_height);
+  if (current) {
+    imageProgressControls_ = {block, card, status, segment, preview, caption, 0};
+    lv_obj_add_event_cb(block, [](lv_event_t *event) {
+      auto app = static_cast<App *>(lv_event_get_user_data(event));
+      auto &controls = app->imageProgressControls_;
+      if (controls.root == lv_event_get_target_obj(event))
+        controls = {};
+    }, LV_EVENT_DELETE, this);
+    if (preview && !imageProgress_.revealed) imageProgress_.phase = "preparing";
+  }
+  return asset.empty() ? std::string() : "penchat-image:" + asset.at("ref").get<std::string>();
 }
 void App::replyContent(lv_obj_t *parent, const std::string &text, int width,
                        const std::string &id, bool live) {
@@ -1635,9 +1757,10 @@ void App::replyContent(lv_obj_t *parent, const std::string &text, int width,
     }, LV_EVENT_DELETE, cleanup);
     webControls_[id] = std::move(control);
   }
+  const auto displayedImage = renderGeneratedImage(parent, width, id, generatedReplyImage(web));
   if (!text.empty()) {
-    richMessage(parent, text, width, false, id);
-  } else if (live && receivingReply_ && !inlineSearch) {
+    richMessage(parent, text, width, false, id, displayedImage);
+  } else if (live && receivingReply_ && !inlineSearch && imageProgress_.message != id && displayedImage.empty()) {
     // A UI-only placeholder: never mix it into Markdown or saved output.
     generationHint_ = label(parent, "正在生成…", 0, 0, width, readingFontSize());
     lv_obj_add_event_cb(generationHint_, [](lv_event_t *e) {
@@ -1687,12 +1810,14 @@ void App::renderMessageRows(lv_obj_t *parent,const Json &messages,const std::str
       continue;
     }
     photoGroup = nullptr;
+    const auto id = m["id"].get<std::string>();
+    const bool live = !readOnly && id == assistant_;
+    const std::string content = live ? output_ : stringValue(m, "output_text");
+    const auto userText = user ? emojiEditorText(content) : std::string();
     int contentWidth = user ? width * 3 /4 : width;
-    if (user && stringValue(m, "stored_path").empty() &&
-        stringValue(m, "original_path").empty()) {
+    if (user && !hasImage) {
       lv_point_t measured;
-      const auto text = stringValue(m, "output_text");
-      lv_text_get_size(&measured, text.c_str(), font(readingFontSize()), 0, 0, LV_COORD_MAX,
+      lv_text_get_size(&measured, userText.c_str(), font(readingFontSize()), 0, 0, LV_COORD_MAX,
                        LV_TEXT_FLAG_NONE);
       contentWidth = std::min(contentWidth, std::max(uiMetrics_.dp(48), int(measured.x) + uiMetrics_.dp(24)));
     }
@@ -1709,11 +1834,7 @@ void App::renderMessageRows(lv_obj_t *parent,const Json &messages,const std::str
     lv_obj_set_style_radius(wrap, user ? uiMetrics_.dp(18) : 0, 0);
     if(user&&!readOnly)messageLongPress(wrap,m["id"].get<std::string>());
     const int textWidth = contentWidth - (hasImage ? 0 : (user ? uiMetrics_.dp(24) : uiMetrics_.dp(16)));
-    auto id = m["id"].get<std::string>();
     if(!readOnly && source==session_)scaleMessageRows_[id]=row;
-    const bool live=!readOnly&&id==assistant_;
-    std::string content =
-        live ? output_ : stringValue(m, "output_text");
     auto reason =
         live ? reasoning_ : stringValue(m, "reasoning_text");
     auto metadata =
@@ -1783,11 +1904,13 @@ void App::renderMessageRows(lv_obj_t *parent,const Json &messages,const std::str
       image(imgBox, path, 0, 0, textWidth, uiMetrics_.dp(140),
             [this,original] { requestImageViewer(original); }, user, true);
     }
+    const auto web = webMetadata(id);
     if (!content.empty() || (live && receivingReply_) ||
-        !webMetadata(id).value("web_records", Json::array()).empty()) {
+        (!readOnly && imageProgress_.message == id) || !generatedReplyImage(web).empty() ||
+        !web.value("web_records", Json::array()).empty()) {
       if (user) {
-        if(readOnly)readableLabel(wrap,content,0,0,textWidth,readingFontSize());
-        else label(wrap, content, 0, 0, textWidth, readingFontSize());
+        auto body = label(wrap, userText, 0, 0, textWidth, readingFontSize());
+        if(readOnly)readLabel(body, content, userText != content);
       }
       else {
         auto contentBox =
@@ -2165,6 +2288,10 @@ void App::refreshImages() {
       if (!textures_.count(request.first) ||
           textures_[request.first]->frame != frame)
         texture(request.first, frame);
+      if (generatedPreviews_.count(request.first)) {
+        auto mark = lv_obj_get_child(lv_obj_get_parent(request.first), 0);
+        if (!lv_obj_is_hidden(mark)) lv_obj_set_hidden(mark, true);
+      }
       if (chatPhotos_.count(request.first)) {
         auto holder = lv_obj_get_parent(request.first);
         if (lv_obj_get_width(holder) != frame->width ||
@@ -2207,7 +2334,6 @@ std::string App::pageKey() const {
   if (view_ == "provider") return view_ + ":" + (providerForm_.empty() ? "list" : providerForm_.value("id",std::string("new")));
   if (view_ == "model") return view_ + ":" + modelForm_.value("id",std::string());
   if (view_ == "preset_edit") return view_ + ":" + presetForm_.value("id",std::string());
-  if (view_ == "album") return view_ + ":" + std::to_string(albumPage_);
   if (view_ == "archives") return view_ + ":" + std::to_string(archiveOffset_);
   if (view_ == "archive_chat")return view_+":"+archiveReaderId_+":"+std::to_string(archiveReaderOffset_);
   return view_;
@@ -2381,6 +2507,13 @@ void App::settingsPage() {
       webPolicy == "off" ? "默认关闭" : webPolicy == "recent" ? "使用最近一次状态" : "默认开启",
       [this] { webPolicyPicker(); }, -1, false, true);
 
+  row("plot_enabled","本地函数绘图",config.value("plot_enabled",true)?"允许模型绘图":"已关闭",[this]{
+    db_.setting("plot_enabled",!db_.settings().value("plot_enabled",true));build();
+  },config.value("plot_enabled",true));
+  row("chat_memory","跨会话记忆",chatMemoryEnabled(config)?"已开启 · 管理记忆":"已关闭",
+      [this]{show("chat_memory");});
+  row("image_generation","文生图","图片模型、服务商和调用确认",[this]{show("image_generation");});
+
   section("chat", "聊天");
   row("presets", "会话预设", "管理会话配置", [this] { show("presets"); });
   const auto reasoningMode = config.value("reasoning_display", std::string("collapsed"));
@@ -2547,6 +2680,8 @@ void App::goBack() {
   if(onboardingConfig_&&view_=="provider"&&providerForm_.empty()){onboardingConfig_=false;show("onboarding");return;}
   if(view_=="backup_restore"){backups_->cancel();backupReload_=false;show("settings");return;}
   if (view_ == "update") { updateBack(); return; }
+  if(view_=="image_models"){show("image_generation");return;}
+  if(view_=="chat_memory"||view_=="image_generation"){show("settings");return;}
   if (view_ == "feedback") {
     feedback_->request("keys.cancel");
     if (feedbackView_ == "form") show("settings");
@@ -2598,7 +2733,9 @@ void App::closeNavigation(bool resumeCamera) {
   if (object) {
     if(resumeCamera&&visible_&&inputFocused_) {
       auto panel=lv_obj_get_child(object,0);SurfaceSnapshot snapshot(panel);
-      snapshot.show(-lv_obj_get_width(panel),0,true);
+      snapshot.show(-lv_obj_get_width(panel),0,lv_obj_get_style_bg_opa(object,LV_PART_MAIN),
+                    160,{},lv_anim_path_ease_in_out,theme::mode()==theme::Mode::Light?300:240,
+                    lv_obj_get_style_bg_color(object,LV_PART_MAIN));
     }
     lv_obj_delete(object);
   }
@@ -2614,15 +2751,11 @@ void App::toggleNavigation() {
   closeAttachments();
   resetPull();
   if (view_ == "camera")
-    camera_.stop();
+    stopCamera();
   historyOffset_ = 0;
   navigationScroll_ = 0;
   navigationOpen_ = true;
-  historyDrawer();
-  if(navigation_) {
-    auto panel=lv_obj_get_child(navigation_,0);
-    slideSurfaceIn(panel,-lv_obj_get_width(panel),0);
-  }
+  historyDrawer(true);
 }
 lv_point_t App::photoPoint(lv_point_t point) const {
   if(layout().portrait())return point;
@@ -2635,13 +2768,37 @@ lv_point_t App::photoPoint(lv_point_t point) const {
   return point;
 }
 void App::startCamera() {
-  if(!visible_||!inputFocused_||screenPower_.blocked(ticks())||keyboard_)return;
+  if(!visible_||!inputFocused_||screenPower_.blocked(ticks())||keyboard_||navigationOpen_||
+     camera_.active()||cameraStartPending_)return;
   cameraCapturing_=false;pendingCameraAngle_=-1;cameraError_.clear();
-  camera_.orientation(cameraAutomatic_,cameraAngle_);
-  camera_.start();
+  cameraStartPending_=true;cameraStartDeadline_=ticks()+5000;
+  syncScanner();
+  if(status_)lv_label_set_text(status_,"相机启动中…");
+}
+void App::stopCamera() {
+  cameraStartPending_=false;cameraStartDeadline_=0;
+  camera_.stop();
+}
+void App::cameraTick() {
+  camera_.poll();
+  if(view_!="camera"||!visible_||!inputFocused_||keyboard_||navigationOpen_||!cameraStartDeadline_)return;
+  if(camera_.frame()) {cameraStartDeadline_=0;return;}
+  if(ticks()>=cameraStartDeadline_) {
+    const bool waitingScanner=!scanner_.released();
+    stopCamera();
+    cameraCapturing_=false;
+    cameraError_=waitingScanner?"扫描资源尚未释放，请返回后重试":"相机启动超时，请返回后重试";
+    diagnosticRecord("camera",waitingScanner?"waiting_for_scanner":"first_frame_timeout");
+    if(status_)lv_label_set_text(status_,cameraError_.c_str());
+    return;
+  }
+  if(cameraStartPending_&&scanner_.released()&&!camera_.busy()) {
+    camera_.orientation(cameraAutomatic_,cameraAngle_);
+    camera_.start();cameraStartPending_=false;
+  }
 }
 void App::cameraMode(bool automatic,int angle) {
-  camera_.stop();
+  stopCamera();
   cameraAutomatic_=automatic;cameraAngle_=angle;pendingCameraAngle_=-1;
   db_.setting("camera_auto_orientation",automatic);
   db_.setting("camera_orientation",angle);
@@ -2704,88 +2861,164 @@ void App::cameraPage() {
   lv_obj_set_style_bg_opa(shutterMark,LV_OPA_TRANSP,0);lv_obj_set_scrollable(shutterMark,false);lv_obj_set_clickable(shutterMark,false);lv_obj_center(shutterMark);
   attachIcon(shutterMark,"camera",theme::palette().primaryText, 1.f, uiMetrics_);
   if(layout().portrait())cameraRotatingControls_.push_back(shutterMark);
-  onClick(shutter,[this]{if(inputFocused_&&!screenPower_.blocked(ticks())&&!cameraCapturing_){cameraCapturing_=true;camera_.capture(cameraAngle_);}});
+  onClick(shutter,[this]{if(inputFocused_&&!screenPower_.blocked(ticks())&&!cameraCapturing_&&camera_.frame()){cameraCapturing_=true;camera_.capture(cameraAngle_);}});
   auxiliary(workspace.turn,"rotate90","转向90°",
     [this]{events_.push("camera_mode",{{"auto",false},{"angle",(cameraAngle_+90)%360}});});
   lv_obj_update_layout(body_);cameraControlsOrientation();
   status_=label(preview,cameraError_.empty()?"相机启动中…":cameraError_,uiMetrics_.dp(12),layout().portrait()?layout().safeTop()+uiMetrics_.dp(56):uiMetrics_.dp(12),lv_obj_get_width(preview)-uiMetrics_.dp(24),uiMetrics_.fontSize(UiFont::FormCaption),theme::palette().muted);
 }
 void App::albumPage() {
-  int w = layout().contentWidth();
   pageHeader("相册");
-  std::vector<std::pair<int64_t, std::string>> files;
-  for (auto &dir :
-       std::vector<std::string>{join(dataDir_, "DCIM"), "/userdisk/Pictures"}) {
-    DIR *d = opendir(dir.c_str());
-    if (!d)
-      continue;
-    while (auto e = readdir(d)) {
-      std::string n = e->d_name;
-      auto lower = n;
-      std::transform(lower.begin(), lower.end(), lower.begin(),
-                     [](unsigned char c) { return std::tolower(c); });
-      if (lower.find(".jpg") == std::string::npos &&
-          lower.find(".jpeg") == std::string::npos &&
-          lower.find(".png") == std::string::npos &&
-          lower.find(".bmp") == std::string::npos &&
-          lower.find(".webp") == std::string::npos)
-        continue;
-      auto p = join(dir, n);
-      struct stat st;
-      if (!stat(p.c_str(), &st) && S_ISREG(st.st_mode))
-        files.push_back({int64_t(st.st_mtime), p});
+  if(!albumLoaded_) {
+    label(pageContent_,"正在读取相册…",uiMetrics_.dp(16),uiMetrics_.dp(8),layout().contentWidth(),
+          UiFont::FormNote,theme::palette().muted);
+    return;
+  }
+  if(albumItems_.empty()) {
+    emptyState(albumIndexFailed_?"相册读取失败":"相册还是空的",albumIndexFailed_?
+      "可以返回后重新打开相册。":"拍照时选择“加入系统相册”，照片就会显示在这里。");
+    return;
+  }
+  const int inset=uiMetrics_.dp(12);
+  const int width=std::max(1,layout().bodyWidth()-2*inset);
+  albumColumns_=layout().portrait()?std::max(1,width/uiMetrics_.dp(160)):std::min(3,std::max(1,width/uiMetrics_.touchTarget()));
+  albumColumnPitch_=std::max(1,width/albumColumns_);
+  albumGap_=uiMetrics_.dp(8);
+  albumRowPitch_=uiMetrics_.dp(112)+albumGap_;
+  const auto rows=(albumItems_.size()+albumColumns_-1)/albumColumns_;
+  const auto height=std::min<int64_t>(LV_COORD_MAX/2,int64_t(rows)*albumRowPitch_);
+  albumGrid_=box(pageContent_,inset,albumGap_,width,int(height));
+  lv_obj_set_scrollable(albumGrid_,false);
+  lv_obj_set_scroll_elastic(body_,false);
+  lv_obj_add_event_cb(albumGrid_,[](lv_event_t *event) {
+    static_cast<App *>(lv_event_get_user_data(event))->selectAlbumTile();
+  },LV_EVENT_SHORT_CLICKED,this);
+}
+void App::albumTick() {
+  if(albumIndex_.valid()&&albumIndex_.wait_for(std::chrono::seconds(0))==std::future_status::ready) {
+    try {
+      auto items=albumIndex_.get();
+      if(view_=="album"&&!albumCancel_)albumItems_=std::move(items);
+    } catch(const std::exception &) {
+      if(view_=="album"&&!albumCancel_)albumIndexFailed_=true;
     }
-    closedir(d);
+    if(view_=="album"&&!albumCancel_) {albumLoaded_=true;build();}
   }
-  std::map<std::string, std::string> scanPreviews;
-  for (auto &asset : db_.query("SELECT stored_path,display_src,created_at FROM "
-                               "message_assets WHERE source_type='scan'")) {
-    auto path = asset.value("stored_path", std::string());
-    if (!path.empty() && access(path.c_str(), R_OK) == 0) {
-      files.push_back({asset.value("created_at", int64_t(0)) / 1000, path});
-      scanPreviews[path] = stringValue(asset, "display_src");
-    }
-  }
-  std::sort(files.rbegin(), files.rend());
-  int begin = albumPage_ * 12, end = std::min(int(files.size()), begin + 12);
-  for (int i = begin; i < end; ++i) {
-    auto path = files[i].second;
-    const int columns=layout().portrait()?std::max(1,w/uiMetrics_.dp(160)):3;
-    int pos = i - begin, x = uiMetrics_.dp(10) + (pos % columns) * (w / columns), y = uiMetrics_.dp(4) + (pos / columns) * uiMetrics_.dp(145);
-    auto preview =
-        scanPreviews.count(path) ? scanPreviews[path] : std::string();
-    image(pageContent_, preview.empty() ? path : preview, x, y, w / columns - uiMetrics_.dp(15), uiMetrics_.dp(105),
-          [this, path, preview] {
-            Json image = {{"path", path}, {"source", "album"}};
-            if (!preview.empty())
-              image["previewPath"] = preview;
-            attach(image);
-          });
-    auto caption = label(pageContent_, basename(path), x, y + uiMetrics_.dp(108), w / (layout().portrait()?std::max(1,w/uiMetrics_.dp(160)):3) - uiMetrics_.dp(20), uiMetrics_.fontSize(UiFont::FieldTitle));
-    lv_label_set_long_mode(caption, LV_LABEL_LONG_MODE_DOTS);
-    lv_obj_set_height(caption, font(uiMetrics_.fontSize(UiFont::FieldTitle))->line_height);
-    lv_obj_set_style_text_align(caption, LV_TEXT_ALIGN_CENTER, 0);
-  }
-  const int columns=layout().portrait()?std::max(1,w/uiMetrics_.dp(160)):3;
-  int y = uiMetrics_.dp(4) + ((end - begin + columns-1) / columns) * uiMetrics_.dp(145);
-  if (albumPage_)
-    button(pageContent_, "上一页", uiMetrics_.dp(10), y, uiMetrics_.dp(140), uiMetrics_.dp(44), [this] {
-      --albumPage_;
-      build();
+  if(view_!="album")return;
+  if(!albumLoaded_&&!albumIndex_.valid()) {
+    albumCancel_=false;
+    albumIndex_=std::async(std::launch::async,[this] {
+      std::vector<AlbumItem> items;
+      for(const auto &dir:{join(dataDir_,"DCIM"),std::string("/userdisk/Pictures")}) {
+        std::unique_ptr<DIR,decltype(&closedir)> source(opendir(dir.c_str()),closedir);
+        if(!source)continue;
+        while(auto entry=readdir(source.get())) {
+          if(albumCancel_)return items;
+          const std::string name=entry->d_name;
+          auto extension=name.find_last_of('.');
+          if(extension==std::string::npos)continue;
+          auto suffix=name.substr(extension);
+          for(auto &c:suffix)c=char(std::tolower(static_cast<unsigned char>(c)));
+          if(suffix!=".jpg"&&suffix!=".jpeg"&&suffix!=".png"&&suffix!=".bmp"&&suffix!=".webp")continue;
+          auto path=join(dir,name);
+          struct stat st{};
+          if(!lstat(path.c_str(),&st)&&S_ISREG(st.st_mode))items.push_back({int64_t(st.st_mtime),std::move(path),{}});
+        }
+      }
+      if(albumCancel_)return items;
+      for(const auto &asset:db_.query("SELECT stored_path,display_src,created_at FROM message_assets WHERE source_type='scan'")) {
+        if(albumCancel_)return items;
+        auto path=asset.value("stored_path",std::string());
+        if(!path.empty()&&access(path.c_str(),R_OK)==0)
+          items.push_back({asset.value("created_at",int64_t(0))/1000,std::move(path),stringValue(asset,"display_src")});
+      }
+      std::sort(items.begin(),items.end(),[](const AlbumItem &left,const AlbumItem &right) {
+        return std::tie(left.created,left.path,left.preview)>std::tie(right.created,right.path,right.preview);
+      });
+      std::set<std::string> seen;
+      items.erase(std::remove_if(items.begin(),items.end(),[&](const AlbumItem &item){return !seen.insert(item.path).second;}),items.end());
+      return items;
     });
-  if (end < int(files.size()))
-    button(pageContent_, "下一页", uiMetrics_.dp(170), y, uiMetrics_.dp(140), uiMetrics_.dp(44), [this] {
-      ++albumPage_;
-      build();
-    });
-  if (files.empty())
-    emptyState("相册还是空的", "拍照时选择“加入系统相册”，照片就会显示在这里。");
+  }
+  paintAlbum();
+}
+void App::clearAlbumTiles() {
+  for(const auto &entry:albumTiles_) {
+    images_.discard(entry.second.request);
+    lv_obj_delete(entry.second.holder);
+  }
+  albumTiles_.clear();
+}
+void App::paintAlbum() {
+  if(!albumGrid_)return;
+  if(!visible_||!pageVisible_||screenPower_.blocked(ticks())) {clearAlbumTiles();return;}
+  lv_area_t grid{},viewport{};
+  lv_obj_get_coords(albumGrid_,&grid);lv_obj_get_coords(body_,&viewport);
+  const int firstRow=std::max(0,(viewport.y1-grid.y1)/albumRowPitch_);
+  const int lastRow=(viewport.y2-grid.y1)/albumRowPitch_;
+  const size_t first=std::min(albumItems_.size(),size_t(std::max(0,firstRow-1))*albumColumns_);
+  const size_t end=viewport.y2<grid.y1?first:std::min(albumItems_.size(),size_t(lastRow+2)*albumColumns_);
+  for(auto it=albumTiles_.begin();it!=albumTiles_.end();) {
+    if(it->first>=first&&it->first<end) {++it;continue;}
+    images_.discard(it->second.request);
+    lv_obj_delete(it->second.holder);
+    it=albumTiles_.erase(it);
+  }
+  const auto add=[&](size_t index) {
+    if(albumTiles_.count(index))return;
+    const auto &item=albumItems_[index];
+    const int width=std::max(1,albumColumnPitch_-albumGap_),height=albumRowPitch_-albumGap_;
+    auto holder=box(albumGrid_,int(index%albumColumns_)*albumColumnPitch_,int(index/albumColumns_)*albumRowPitch_,
+                    width,height,theme::palette().surface);
+    lv_obj_set_scrollable(holder,false);lv_obj_set_clickable(holder,false);
+    lv_obj_set_style_radius(holder,uiMetrics_.dp(8),0);
+    lv_obj_set_style_clip_corner(holder,true,0);
+    auto placeholder=label(holder,"",0,0,width,UiFont::FormNote,theme::palette().muted);
+    lv_obj_set_clickable(placeholder,false);lv_obj_center(placeholder);
+    auto picture=imageWidget(holder);
+    lv_obj_set_clickable(picture,false);lv_obj_center(picture);
+    auto key=images_.request(item.preview.empty()?item.path:item.preview,width,height,false,true);
+    placeholders_[picture]=placeholder;
+    imageRequests_.emplace_back(picture,key);
+    albumTiles_.emplace(index,AlbumTile{holder,picture,std::move(key)});
+  };
+  const size_t visibleStart=std::min(end,size_t(firstRow)*albumColumns_);
+  const size_t visibleEnd=std::min(end,size_t(std::max(0,lastRow+1))*albumColumns_);
+  for(size_t i=visibleStart;i<visibleEnd;++i)add(i);
+  for(size_t i=first;i<visibleStart;++i)add(i);
+  for(size_t i=visibleEnd;i<end;++i)add(i);
+}
+void App::selectAlbumTile() {
+  auto device=lv_indev_active();
+  if(!device||!albumGrid_||view_!="album")return;
+  lv_point_t point{};lv_area_t grid{};
+  lv_indev_get_point(device,&point);lv_obj_get_coords(albumGrid_,&grid);
+  const int x=point.x-grid.x1,y=point.y-grid.y1;
+  if(x<0||y<0||x/albumColumnPitch_>=albumColumns_||
+     x%albumColumnPitch_>=albumColumnPitch_-albumGap_||y%albumRowPitch_>=albumRowPitch_-albumGap_)return;
+  const auto index=size_t(y/albumRowPitch_)*albumColumns_+x/albumColumnPitch_;
+  if(!albumTiles_.count(index))return;
+  const auto &item=albumItems_[index];
+  Json selected={{"path",item.path},{"source","album"}};
+  if(!item.preview.empty())selected["previewPath"]=item.preview;
+  attach(selected);
+}
+Json App::albumDiagnostic() const {
+  if(view_!="album")return Json::object();
+  Json tiles=Json::array();
+  for(const auto &entry:albumTiles_) {
+    lv_area_t area{};lv_obj_get_coords(entry.second.holder,&area);
+    tiles.push_back({{"index",entry.first},{"loaded",textures_.count(entry.second.image)!=0},
+                     {"bounds",{area.x1,area.y1,area.x2,area.y2}}});
+  }
+  return {{"loaded",albumLoaded_},{"total",albumItems_.size()},{"columns",albumColumns_},{"tiles",tiles}};
 }
 void App::persistReply(const std::string &status, const Json &error) {
   if (assistant_.empty())
     return;
   if(status=="complete" && !messageTimeline_.contains("completed_at"))messageTimeline_["completed_at"]=nowMs();
   auto metadata=reasoningMetadata_;metadata["timeline"]=messageTimeline_;
+  reasoningMetadata_.erase("_memory_change");
   db_.queueMessage(session_, assistant_, networkGeneration_, ++saveVersion_, output_,
                    reasoning_, status, error, metadata);
   persistDirty_ = false;
@@ -2813,6 +3046,7 @@ void App::stopNetwork() {
   generating_ = false;
   receivingReply_ = false;
   assistant_.clear();
+  imageProgress_ = {};
   ++networkGeneration_;
 }
 bool App::canSend() {
@@ -2855,6 +3089,26 @@ void App::sendPrepared(Json model, Json input, const std::string &retryId,
     model["web_enabled"] = webEnabled(sessionPreferences_, db_.settings());
   model["web_binary"] = join(workspace_, "assets/bin/penchat-web-search");
   model["web_asset_root"] = join(dataDir_, "assets");
+  const auto toolSettings=db_.settings();
+  try {
+    validateToolModel(model);
+    model["plot_enabled"]=toolSettings.value("plot_enabled",true);
+    model["memory_enabled"]=chatMemoryEnabled(toolSettings)&&
+        !sessionPreferences_.value("memory_paused",false);
+    model["memory_writable"]=retryId.empty()&&hasChatText(draft);
+    model["image_generation_enabled"]=retryId.empty()&&hasChatText(draft);
+  } catch(const std::exception &) {
+    model["web_enabled"]=false;
+  }
+  ChatToolServices services;
+  services.userText=normalizedChatText(draft);
+  services.plotFont=plotFontPath_;
+  if(model.value("memory_enabled",false)) {
+    try {services.memories=chatMemoryEntries(toolSettings);}
+    catch(const std::exception &) {model["memory_enabled"]=false;}
+  }
+  auto imageSettings=toolSettings.value("image_generation",Json::object());
+  if(!imageSettings.is_object())imageSettings=Json::object();
   bindPreferences(model);
   sessionPreferences_["has_sent"] = true;
   std::string preparedAssistant;
@@ -2862,6 +3116,12 @@ void App::sendPrepared(Json model, Json input, const std::string &retryId,
     const auto sent=db_.commitDraftSend(contextDraft_,session_,normalizedChatText(draft),
         sessionPreferences_,model,sendActionAt_,prepared,checkpoint);
     preparedAssistant=sent.at("message").get<std::string>();
+    if(model.value("memory_writable",false)) {
+      const auto source=db_.query("SELECT id,output_text FROM chat_messages WHERE role='user' AND session_id=? ORDER BY seq DESC LIMIT 1",{session_});
+      if(!source.empty()&&source[0]["output_text"]==services.userText)
+        services.userMessage=source[0]["id"].get<std::string>();
+      else model["memory_writable"]=false;
+    }
     loadDraft(session_);
   }
   if (network_.joinable())
@@ -2891,10 +3151,31 @@ void App::sendPrepared(Json model, Json input, const std::string &retryId,
   persistDirty_ = false;
   saveInFlight_ = false;
   saveVersion_ = 0;
+  auto approval=std::make_shared<std::atomic<int>>(0);
+  imageApproval_=approval;
+  imageProgress_={};
   network_ = std::thread([this, model = std::move(model), input = std::move(input),
-                          session = session_, message = assistant_, generation] {
+                          session = session_, message = assistant_, generation, approval,
+                          services=std::move(services), imageSettings=std::move(imageSettings)]() mutable {
     try {
       auto requestModel = model.contains("api_key") ? model : db_.requestModel(model);
+      if(model.value("image_generation_enabled",false)&&!imageSettings.value("model",std::string()).empty())
+        services.image=imageConnection(std::move(imageSettings));
+      services.approveImage=[this,approval,generation](Json detail) {
+        if(cancel_)return false;
+        detail["generation"]=generation;
+        events_.push("chat_image_approve",std::move(detail));
+        const auto deadline=ticks()+120000;
+        while(!cancel_&&*approval==0&&ticks()<deadline)
+          std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        int pending=0;
+        approval->compare_exchange_strong(pending,-1);
+        return !cancel_&&*approval==1;
+      };
+      services.imageProgress=[this,generation,session,message](const char *phase,const std::string &shape,int64_t started) {
+        events_.pushLatest("chat_image_progress",{{"generation",generation},{"session",session},
+          {"message",message},{"phase",phase},{"shape",shape},{"started",started}});
+      };
       std::function<Json(const Json &)> compact;
       if (requestModel.value("web_enabled", false)) {
         auto toolSnapshot = db_.contextSnapshot(session, false, true);
@@ -2912,7 +3193,10 @@ void App::sendPrepared(Json model, Json input, const std::string &retryId,
           result["checkpoint"] = db_.commitToolCompression(session, message, result["checkpoint"], state, cancel_);
         return result;
       };
-      streamChat(requestModel, input, cancel_, events_, generation, std::move(saveCompaction));
+      std::function<Json(const Json &)> continuation;
+      if(compact)continuation=std::move(saveCompaction);
+      streamChat(requestModel, std::move(input), cancel_, events_, generation,
+        std::move(continuation),std::move(services));
     } catch (const std::exception &error) {
       events_.push("network_error", {{"generation", generation}, {"error", error.what()}});
     }
@@ -3204,8 +3488,11 @@ void App::updateInputFocus() {
   if(inputFocused_!=media) {
     inputFocused_=media;
     if(!media) {
+      // A system cover owns the next contact. A departing surface must not
+      // leave an invisible blocker waiting when native focus is granted again.
+      motion::finishAll();
       editorDefaultOfficial_.clear();
-      camera_.stop();
+      stopCamera();
       // This can occur after input already expired, so it must not depend on
       // touchLeaseActive_ changing a second time to release the OCR session.
       if(editor_.active){
@@ -3268,6 +3555,7 @@ void App::suspend(bool value) {
   if (value) {replyCancel_=true;if(contextRegenerating_)cancelContext();editorInterrupt();}
   if (value) {
     visible_ = false;
+    if(imageApprovalModal_&&modal_==imageApprovalModal_)lv_obj_delete(modal_);
     cancelWebReader();
     if(viewerScanResult_)closeImageViewer(false);
     scanner_.eligible(false, session_);
@@ -3290,7 +3578,7 @@ void App::suspend(bool value) {
   input_.cancel();
   updateInputFocus();
   if (value) {
-    camera_.stop();
+    stopCamera();
   } else if (visible_ && editor_.active && !keyboard_) {
     editorPolicy(!editorSelectionOnly_);
     auto notice=std::move(editor_.notice);editorChanged();
@@ -3323,14 +3611,17 @@ void App::shutdown() {
   // Signal every independent task before waiting for any one of them. A slow
   // compaction/image job must not leave another request or capture running.
   cancel_ = true; modelCancel_ = true; titleCancel_ = true;
+  imageModelCancel_ = true;
+  albumCancel_=true;
   contextCancel_ = true; replyCancel_ = true;
   resetBack();
   closeImageViewer(false);
   display_.visible(false);
+  if(albumIndex_.valid())albumIndex_.wait();
   images_.stop();
   scanner_.eligible(false, session_);
   scanner_.stop();
-  camera_.stop();
+  stopCamera();
   cancelContext();
   if (sessionInfoWorker_.joinable()) sessionInfoWorker_.join();
   replyCancel_=true;if(replyWorker_.joinable())replyWorker_.join();replyBusy_=false;
@@ -3352,12 +3643,13 @@ void App::shutdown() {
   cancel_ = true;
   modelCancel_ = true;
   titleCancel_ = true;
-  camera_.stop();
+  stopCamera();
   clearCrop();
   if (network_.joinable())
     network_.join();
   if (modelWorker_.joinable())
     modelWorker_.join();
+  if(imageModelWorker_.joinable())imageModelWorker_.join();
   if (titleWorker_.joinable())
     titleWorker_.join();
   if (generating_ && !assistant_.empty())
@@ -3483,6 +3775,10 @@ void App::routeTouch(const Json &m) {
     input_.touch(x, y, pressed);
 }
 void App::handle(const Json &m) {
+#ifdef PENCHAT_CVI_PLATFORM
+  const auto fieldFailure=fieldError(m.value("type",std::string()),m);
+  if(!fieldFailure.is_null())bridge_.send("field.error",fieldFailure);
+#endif
   auto type = m.value("type", std::string());
 #ifndef PENCHAT_NATIVE_DEVICE
   if(type=="update.test" && std::getenv("PENCHAT_TEST_UPDATE_CONFIG")){updater_->request(m.value("operation",std::string()),m.value("args",Json::object()));return;}
@@ -3542,6 +3838,12 @@ void App::handle(const Json &m) {
   }
   if (m.value("generation", bridge_.generation()) != bridge_.generation())
     return;
+  if(type=="voice.capabilities") {
+    voiceAvailable_=m.value("available",false);
+    if(editor_.active&&!keyboard_)editorBuild();
+    return;
+  }
+  if(type=="voice.result") {editorVoiceResult(m);return;}
   if(type=="screen.power") {applyScreenPower(m);return;}
   if(type=="pen.observe.result") {
     if(m.value("requestId",std::string())!=penObserverRequest_)return;
@@ -3764,6 +4066,9 @@ void App::tick() {
   const bool officialReader=officialReaderInput();
   if(!officialReader){if(officialPopupContact_)input_.interrupt();officialPopupContact_=false;officialComposerHit_.clear();officialContactIds_.clear();stopOfficialReaderGlide();officialReaderDown_=officialReaderCaptured_=officialReaderDragging_=false;officialReaderPending_=0;}
   auto touches=touchInput_.poll((visible_ && !keyboard_ && touchLeaseActive_)||officialReader, reservedTop);
+  if(touchInput_.active()&&!touchReadyReported_){
+    touchReadyReported_=true;bridge_.send("touch.opened");
+  }
   for(const auto &touch:touches){
     if(!officialReaderInput()&&(!visible_ || keyboard_ || !inputFocused_ || !inputFocus_.allowed(ticks()))) { updateInputFocus();touchInput_.close();break; }
     handle(touch);
@@ -3782,6 +4087,10 @@ void App::tick() {
   }
   imageReturnTick();
   for (const auto &saved : db_.saveEvents()) {
+#ifdef PENCHAT_CVI_PLATFORM
+    const auto fault=fieldError(saved.type,saved.data);
+    if(!fault.is_null())bridge_.send("field.error",fault);
+#endif
     if(saved.type=="draft_error"){notice_="草稿未保存，请检查存储空间";continue;}
     if(saved.data.value("key",std::string())=="ocr_multiline"){ocrModeSaved(saved);continue;}
     if(saved.data.value("key",std::string())=="prefer_official_keyboard"||saved.data.value("key",std::string())=="quick_official_keyboard"){officialKeyboardPreferenceSaved(saved);continue;}
@@ -3797,6 +4106,9 @@ void App::tick() {
           sessionInfoSession_ == session) refreshSessionInfo();
       if (saved.data.value("status", std::string()) == "complete") {
         historyDirty_=true; scheduleTitle(session, message);
+        const auto memory=saved.data.value("memory_saved",std::string());
+        if(session==session_&&view_=="chat"&&visible_&&!memory.empty())
+          replyToast(memory=="saved"?"已更新记忆":"记忆已更改或暂停，本次写入未保存");
       }
       if (message == assistant_ &&
           saved.data.value("generation", -1) == networkGeneration_) {
@@ -3834,11 +4146,17 @@ void App::tick() {
     afterScanRelease_ = {};
     callback();
   }
+  cameraTick();
+  albumTick();
   syncScanner();
   if (feedbackDirty_ && view_ == "feedback" && !editor_.active && !touchDown_ && !readBusy() && !modal_ && visible_) {
     feedbackDirty_ = false; build();
   }
   for (auto &e : events_.drain()) {
+#ifdef PENCHAT_CVI_PLATFORM
+    const auto fault=fieldError(e.type,e.data);
+    if(!fault.is_null())bridge_.send("field.error",fault);
+#endif
     if((e.type=="photo"||e.type=="camera_started"||e.type=="camera_error"||e.type=="camera_sensor"||e.type=="camera_orientation")&&e.data.value("generation",uint64_t(0))!=camera_.generation()) {
       if(e.type=="photo")unlink(e.data.value("path",std::string()).c_str());
       continue;
@@ -3922,7 +4240,7 @@ void App::tick() {
       scanEvent(e);
       continue;
     }
-    if(replyEvent(e))continue;
+    if(chatToolEvent(e)||replyEvent(e))continue;
     if (sessionInfoEvent(e)) continue;
     if(messageEvent(e))continue;
     if (e.type=="cancel_scan_review") {
@@ -3955,7 +4273,7 @@ void App::tick() {
     if (e.type == "image_view_request") {
       if ((view_ == "chat"||view_=="archive_chat") && visible_ && !keyboard_ && !editor_.active && !modal_ &&
           !navigationOpen_ && !imageViewer_ && e.data.value("session",std::string()) == (view_=="archive_chat"?archiveReaderId_:session_))
-        openImageViewer(e.data.value("path",std::string()));
+        openImageViewer(e.data.value("path",std::string()),false,e.data.value("plot",Json()));
       continue;
     }
     if (e.type == "image_delete_request") {
@@ -4147,6 +4465,7 @@ void App::tick() {
                       : e.type == "cancelled" ? "cancelled"
                                               : "error";
         Json err = e.type == "network_error" ? e.data["error"] : Json();
+        if(e.type=="done"&&e.data.contains("memory_change"))reasoningMetadata_["_memory_change"]=e.data["memory_change"];
         persistReply(status, err);
         if (e.type == "network_error")
           notice_ = e.data.value("error", std::string("网络错误"));
@@ -4174,14 +4493,13 @@ void App::tick() {
       cropView(e.data.value("action",std::string()));
     else if (e.type == "camera_error" && view_ == "camera") {
       diagnosticRecord("camera", "error");
+      cameraStartDeadline_=0;
       cameraCapturing_=false;
       cameraError_=e.data.value("error", std::string("相机失败"));
       error(cameraError_);
     }
     else if (e.type == "camera_started" && view_ == "camera") {
       diagnosticRecord("camera", "started");
-      if (status_)
-        lv_label_set_text(status_, "");
     } else if (e.type == "photo") {
       diagnosticRecord("camera", "photo", e.data);
       if (view_ == "camera" && visible_ && !navigationOpen_)
@@ -4233,6 +4551,7 @@ void App::tick() {
   if (persistDirty_ && !saveInFlight_ && ticks() >= persistDue_)
     persistReply("streaming");
   flushChatRender();
+  imageProgressTick();
   syncReplyControls();
   if (view_ == "camera" && cameraAutomatic_ && pendingCameraAngle_>=0 && !cameraCapturing_ && !touchDown_ && visible_) {
     cameraAngle_=pendingCameraAngle_;pendingCameraAngle_=-1;
@@ -4288,7 +4607,7 @@ Json App::diagnostics() const {
                            {"width", r.contentWidth}});
     }
   Json photoBounds = Json::array();
-  for (auto object : chatPhotos_) {
+  auto photoDiagnostic = [&photoBounds](lv_obj_t *object) {
     auto holder = lv_obj_get_parent(object);
     lv_area_t bounds;
     lv_obj_get_coords(holder, &bounds);
@@ -4298,7 +4617,10 @@ Json App::diagnostics() const {
          {"width", lv_obj_get_width(holder)},
          {"height", lv_obj_get_height(holder)},
          {"radius", lv_obj_get_style_radius(holder, LV_PART_MAIN)}});
-  }
+  };
+  for (auto object : chatPhotos_) photoDiagnostic(object);
+  for (auto object : generatedPreviews_)
+    if (textures_.count(object)) photoDiagnostic(object);
   auto model = db_.activeModel();
   auto selected = sessionPreferences_.value("model_id", std::string());
   if (!selected.empty()) {
@@ -4444,6 +4766,9 @@ Json App::diagnostics() const {
       {"scan_warning", scanWarningText_},
       {"scan_warning_bounds", bounds(scanWarning_ && !lv_obj_is_hidden(scanWarning_)?scanWarning_:nullptr)},
       {"scan_released", scanner_.released()},
+      {"chat_tool_confirmation",chatToolConfirmation_?bounds(chatToolConfirmation_):Json()},
+      {"image_approval_pending",imageApprovalModal_&&modal_==imageApprovalModal_},
+      {"image_progress",imageProgressDiagnostic()},
       {"send_center_x2", send.x1 + send.x2},
       {"send_center_y2", send.y1 + send.y2},
       {"send_diameter", send.x2 - send.x1 + 1},
@@ -4453,6 +4778,9 @@ Json App::diagnostics() const {
       {"attachment_button",chatControls_?bounds(lv_obj_get_child(chatControls_,layout().portrait()?1:0)):Json()},
       {"composer_text_bounds", {entry.x1,entry.y1,entry.x2,entry.y2}},
       {"navigation_open", navigationOpen_},
+      {"history_backdrop_opacity",navigation_?lv_obj_get_style_bg_opa(navigation_,LV_PART_MAIN):0},
+      {"history_slide_x",navigation_?lv_obj_get_style_translate_x(lv_obj_get_child(navigation_,0),LV_PART_MAIN):0},
+      {"menu_backdrop_opacity",attachments_?lv_obj_get_style_bg_opa(attachments_,LV_PART_MAIN):0},
       {"session_info", view_ == "session_info" ? sessionInfoData_ : Json::object()},
       {"session_info_busy", sessionInfoBusy_},
       {"context_usage", contextUsageDiagnostic()},
@@ -4511,6 +4839,9 @@ Json App::diagnostics() const {
       {"camera_ready",
        cameraImage_ && textures_.count(cameraImage_) && cameraError_.empty()},
       {"camera_generation",camera_.generation()},
+      {"camera_worker_busy",camera_.busy()},
+      {"camera_start_pending",cameraStartPending_},
+      {"camera_error",cameraError_},
       {"camera_angle", cameraAngle_},
       {"camera_control_rotations", [this] {
         Json rotations=Json::array();
@@ -4576,6 +4907,7 @@ Json App::diagnostics() const {
            : 0},
       {"scroll_y", body_ ? lv_obj_get_scroll_y(body_) : 0},
       {"settings", settingsDiagnostic()},
+      {"album",albumDiagnostic()},
       {"balances", balanceDiagnostic()},
       {"ui_scale", {{"saved",uiScaleSaved_},{"applied",uiMetrics_.scalePercent()},{"draft",uiScaleDraft_},
         {"pending",!uiScaleRequest_.empty()},{"ready",uiScaleReady_},{"error",!uiScaleError_.empty()},

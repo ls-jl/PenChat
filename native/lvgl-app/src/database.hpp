@@ -104,6 +104,7 @@ public:
   void retrySaves();
   void flush();
   Json storageStats();
+  void changeChatMemory(const std::string &operation,const std::string &id,const std::string &text);
   Json requestModel(const Json &model);
   Json providers();
   Json providerForm(const std::string &id);

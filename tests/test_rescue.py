@@ -22,12 +22,13 @@ class Server(http.server.BaseHTTPRequestHandler):
   body=self.rfile.read(int(self.headers['Content-Length']));self.posts.append((json.loads(body),dict(self.headers)))
   reply=b'{"ok":true}';self.send_response(self.post_status);self.send_header('Content-Length',str(len(reply)));self.end_headers();self.wfile.write(reply)
 class Probe:
- def __init__(self,root,url,retry_unit_ms=1,extra_env=None,abi_bits=64):
+ def __init__(self,root,url,retry_unit_ms=1,extra_env=None,abi_bits=64,startup_fixture=None):
   self.root=pathlib.Path(root);self.data=self.root/'data';self.public=self.root/'public';self.workspace=self.root/'workspace'
   for d in [self.data,self.public,self.workspace]:d.mkdir(exist_ok=True)
   self.p=subprocess.Popen([str(BINARY)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,env=dict(os.environ,**(extra_env or {})))
-  self.p.stdin.write(json.dumps(dict(root=url,abi_bits=abi_bits,retry_unit_ms=retry_unit_ms,endpoint=url+'logs',data=str(self.data),public=str(self.public),workspace=str(self.workspace)))+'\n');self.p.stdin.flush()
-  assert json.loads(self.p.stdout.readline())['platform']=='rk3562'
+  self.p.stdin.write(json.dumps(dict(root=url,abi_bits=abi_bits,retry_unit_ms=retry_unit_ms,endpoint=url+'logs',data=str(self.data),public=str(self.public),workspace=str(self.workspace),startup_fixture=startup_fixture))+'\n');self.p.stdin.flush()
+  self.environment=json.loads(self.p.stdout.readline())
+  assert self.environment['platform']==(startup_fixture or {}).get('platform','rk3562')
  def cmd(self,op,**data):
   self.p.stdin.write(json.dumps(dict(op=op,**data))+'\n');self.p.stdin.flush();return json.loads(self.p.stdout.readline())
  def wait(self,predicate,seconds=12):
@@ -53,6 +54,37 @@ class Tests(unittest.TestCase):
   self.probe=Probe(self.root,self.url)
   with sqlite3.connect(self.probe.data/'penchat.db') as db:db.execute('create table schema_meta(key text,value text)');db.execute("insert into schema_meta values('schema_version','3')")
  def tearDown(self):self.probe.close();self.temp.cleanup()
+ def test_tagged_source_layout_preserves_only_owned_surface_observation(self):
+  self.probe.close()
+  fixture=dict(platform='rk3562',host_abi='armhf',soc='cv1813h',fixture_falcon_sha256='5d10e59f6bc8dddb8111cf4f63542ca88b98bce3de0cb8d61d6733e2bf798598',
+               payload=dict(platform='cv1826-s',extended_startup_diagnostics=True,test_run='01234567-89ab-4def-8012-3456789abcde'))
+  self.probe=Probe(self.root,self.url,abi_bits=32,startup_fixture=fixture)
+  self.probe.cmd('report',code='startup',startup_stage='firmware_verified',startup_failure='display_source_layout',
+                 surface_observation='handle_available',surface_handle='PRIVATE_HANDLE')
+  self.probe.wait(lambda s:s['report'].get('status')=='sent')
+  payload=Server.posts[-1][0]
+  self.assertEqual(payload['rescue']['surface_observation'],'handle_available')
+  self.assertEqual(payload['startup_diagnostics']['display_observation']['source_layout'],'unverified')
+  self.assertNotIn('PRIVATE_HANDLE',json.dumps(payload))
+ def test_standard_cvi_payload_enables_only_matching_y08_surface(self):
+  self.probe.close()
+  fingerprint='5d10e59f6bc8dddb8111cf4f63542ca88b98bce3de0cb8d61d6733e2bf798598'
+  cases=((fingerprint,'armhf',True),('1'*64,'armhf',False),(fingerprint,'aarch64',False))
+  for index,(actual,abi,expected) in enumerate(cases):
+   if index:self.probe.close()
+   fixture=dict(platform='cv1826-s',host_abi=abi,compatible=True,fixture_falcon_sha256=actual,
+                payload=dict(platform='cv1826-s',abi_bits=32))
+   self.probe=Probe(self.root,self.url,abi_bits=32,startup_fixture=fixture)
+   self.assertEqual(self.probe.environment.get('y08_candidate',False),expected)
+   self.assertNotIn('independent_reporter',self.probe.environment['payload'])
+ def test_fast_exit_uses_matching_native_pid_only(self):
+  for pid,expected in ((701,'early_exit'),(700,'data_init')):
+   (self.probe.data/'native-exit.json').write_text(json.dumps(dict(pid=700,startup_failure='data_init',startup_stage='display_initialized')))
+   (self.probe.data/'last-exit.json').write_text(json.dumps(dict(pid=700)))
+   self.probe.cmd('report',code='startup',exit_pid=pid,startup_failure='early_exit')
+   until=time.monotonic()+5
+   while not any(p['rescue'].get('startup_failure')==expected for p,_ in Server.posts) and time.monotonic()<until: time.sleep(.03)
+   self.assertTrue(any(p['rescue'].get('startup_failure')==expected for p,_ in Server.posts),expected)
  def release(self,version='0.3.2',machine=183,compatible=True,extra=None):
   elf=bytearray(64);elf[:6]=b'\x7fELF\x02\x01';elf[18:20]=machine.to_bytes(2,'little')
   path=self.root/'package.amr'
@@ -142,6 +174,86 @@ class Tests(unittest.TestCase):
   self.assertEqual(len(Server.posts),1);body,headers=Server.posts[0];self.assertNotIn('SECRET_',json.dumps(body));self.assertEqual(headers['Authorization'],'Bearer FAKE_RESCUE_TOKEN')
   self.probe.cmd('report',code='startup');time.sleep(.2);self.assertEqual(len(Server.posts),1)
   self.probe.close();self.probe=Probe(self.root,self.url);self.probe.cmd('report',code='startup');time.sleep(.2);self.assertEqual(len(Server.posts),1)
+ def test_startup_failure_phases_are_filtered_and_deduplicated(self):
+  self.probe.close()
+  falcon='5d10e59f6bc8dddb8111cf4f63542ca88b98bce3de0cb8d61d6733e2bf798598'
+  fixture=dict(host_abi='armhf',soc='cv1813h',fixture_falcon_sha256=falcon,
+               payload=dict(platform='cv1826-s',test_run='01234567-89ab-4def-8012-3456789abcde'))
+  self.probe=Probe(self.root,self.url,abi_bits=32,startup_fixture=fixture)
+  cases=[('runtime_load',None),('display_firmware','runtime_loaded'),('compositor_init','runtime_loaded'),
+         ('child_start','runtime_loaded'),('early_exit','screen_configured'),
+         ('first_frame_timeout','interface_initialized'),('touch_open','first_frame_presented')]
+  for index,(failure,stage) in enumerate(cases,1):
+   self.probe.cmd('report',code='startup',startup_failure=failure,startup_stage=stage,
+                  falcon_sha256='f'*64,description='SECRET_CHAT')
+   self.probe.wait(lambda s:s['report']['status']=='sent' and len(Server.posts)==index)
+   report=Server.posts[-1][0]['rescue']
+   self.assertEqual((report['startup_failure'],report.get('startup_stage')),(failure,stage))
+   self.assertEqual((report['host_abi'],report['soc'],report['falcon_sha256'],report['test_run']),
+                    ('armhf','cv1813h',falcon,fixture['payload']['test_run']))
+   self.assertNotIn('SECRET_',json.dumps(Server.posts[-1][0]))
+  self.probe.cmd('report',code='startup',startup_failure='touch_open',startup_stage='first_frame_presented')
+  time.sleep(.2)
+  self.assertEqual(len(Server.posts),len(cases))
+  self.probe.cmd('report',code='startup',startup_failure='SECRET_CHAT',startup_stage='/private/path')
+  self.probe.wait(lambda s:s['report']['status']=='sent' and len(Server.posts)==len(cases)+1)
+  report=Server.posts[-1][0]['rescue']
+  self.assertNotIn('startup_failure',report)
+  self.assertNotIn('startup_stage',report)
+ def test_extended_startup_report_uses_only_structured_evidence(self):
+  self.probe.close()
+  fixture=dict(payload=dict(platform='cv1826-s',extended_startup_diagnostics=True,
+                            test_run='01234567-89ab-4def-8012-3456789abcde'))
+  self.probe=Probe(self.root,self.url,startup_fixture=fixture)
+  (self.probe.data/'lvgl-runtime.log').write_text(
+   'NATIVE_STARTUP stage=display elapsed_ms=12\n'
+   'DISPLAY_PROBE {"mode":"cvi-shared","query_errno":0,"reason":"SECRET_chat"}\n'
+   'penchat-lvgl: SECRET_unstructured\n')
+  self.probe.cmd('report',code='startup',startup_stage='display_initialized',startup_failure='data_init')
+  self.probe.wait(lambda s:s['report']['status']=='sent' and len(Server.posts)==1)
+  payload=Server.posts[-1][0]
+  self.assertEqual(payload['startup_diagnostics']['native_startup'],[dict(stage='display',elapsed_ms=12)])
+  self.assertEqual(payload['startup_diagnostics']['display_probe'],dict(mode='cvi-shared',query_errno=0))
+  self.assertNotIn('SECRET_',json.dumps(payload))
+  self.probe.cmd('report',code='module',startup_failure='runtime_load',runtime_load_step='runtime_integrity')
+  self.probe.wait(lambda s:s['report']['status']=='sent' and len(Server.posts)==2)
+  detail=Server.posts[-1][0]['startup_diagnostics']
+  self.assertEqual(detail['runtime_load_step'],'runtime_integrity')
+  self.assertEqual(detail['native_startup'],[])
+ def test_tagged_rk_hardware_failure_uploads_device_tree_without_stale_exit(self):
+  self.probe.close()
+  tree=dict(source='none',family='unknown',proc=dict(model=dict(status='open_failed',errno=2)),
+            sysfs=dict(compatible=dict(status='read',values=['vendor,p5'])))
+  fixture=dict(device_tree=tree, payload=dict(platform='rk3562',extended_startup_diagnostics=True,
+                 test_run='01234567-89ab-4def-8012-3456789abcde'))
+  self.probe=Probe(self.root,self.url,startup_fixture=fixture)
+  (self.probe.data/'last-exit.json').write_text('{"pid":5678,"status":139}')
+  (self.probe.data/'lvgl-runtime.log').write_text('NATIVE_STARTUP stage=display elapsed_ms=12\n')
+  self.probe.cmd('report',code='unsupported_hardware')
+  self.probe.wait(lambda s:s['report']['status']=='sent')
+  payload=Server.posts[-1][0]
+  self.assertEqual(payload['startup_diagnostics']['device_tree'],tree)
+  self.assertEqual(payload['startup_diagnostics']['native_startup'],[])
+  self.assertNotIn('pid',payload['rescue'])
+ def test_tagged_rk_ready_preserves_actual_soc_and_current_startup(self):
+  self.probe.close()
+  tag='01234567-89ab-4def-8012-3456789abcde'
+  fixture=dict(platform='rk3562',hardware_family='rockchip',host_abi='aarch64',compatible=True,
+   soc='rk3566',device_tree=dict(source='proc',family='rockchip'),
+   payload=dict(platform='rk3562',extended_startup_diagnostics=True,test_run=tag))
+  self.probe=Probe(self.root,self.url,startup_fixture=fixture)
+  (self.probe.data/'last-exit.json').write_text('{"pid":5678,"status":139}')
+  (self.probe.data/'lvgl-runtime.log').write_text('NATIVE_STARTUP stage=presented elapsed_ms=400\nTOUCH_READY\n')
+  self.probe.cmd('report',code='candidate_ready',startup_stage='first_frame_presented')
+  self.probe.wait(lambda s:s['report']['status']=='sent')
+  payload=Server.posts[-1][0]
+  self.assertEqual(payload['type'],'candidate_ready')
+  self.assertEqual(payload['rescue']['test_run'],tag)
+  self.assertEqual(payload['rescue']['soc'],'rk3566')
+  self.assertNotIn('pid',payload['rescue'])
+  self.assertEqual(payload['startup_diagnostics']['native_startup'],[dict(stage='presented',elapsed_ms=400)])
+  self.assertEqual(payload['startup_diagnostics']['device_tree']['source'],'proc')
+  self.assertTrue(payload['startup_diagnostics']['touch_opened'])
  def test_wrong_support_library_cannot_be_forced(self):
   wrong=bytearray(64);wrong[:6]=b'\x7fELF\x01\x01';wrong[18]=40;wrong[37]=4
   _,sha,_=self.release(extra=('assets/scanner/lib/injected.so',wrong));self.listed();self.assertEqual(self.prepared(sha,force=True)['status'],'error')
