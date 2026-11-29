@@ -86,9 +86,23 @@ for width,height,scale in [(960,266,100),(640,260,150),(568,1210,150)]:
             app.editor_action('emoji-open')
             wait_for(lambda:editor(app)['emoji_panel'])
             assert 'voice' not in editor(app)['actions']
-            capture(app,OUT/f'{width}x{height}-emoji.png')
+            actions=editor(app)['actions']
+            tabs=[actions[f'emoji-tab:{i}'] for i in range(6)]
+            delete=actions['delete']
+            assert 'emoji-group' not in actions
+            assert all(b[1]==delete[1] and b[3]==delete[3] for b in tabs)
+            assert all(a[2]<b[0] for a,b in zip(tabs,tabs[1:]+[delete]))
+            assert delete[3]<height and delete[1]>actions['emoji-insert:😀'][3]
+            picker=OUT/f'{width}x{height}-emoji.png'
+            capture(app,picker)
+            assert emoji_colors(picker,tabs[0])[0]>10
+            assert emoji_colors(picker,tabs[-1])[1]>10
             app.editor_action('emoji-insert:😀')
             wait_for(lambda:editor(app)['length']==1)
+            for group,example in [(5,'❤️'),(1,'👋'),(0,'😀')]:
+                app.editor_action(f'emoji-tab:{group}')
+                wait_for(lambda:f'emoji-insert:{example}' in editor(app)['actions'])
+                assert editor(app)['length']==1
             app.editor_action('emoji-insert:😂')
             wait_for(lambda:editor(app)['length']==2)
             assert editor(app)['emoji_panel']
@@ -118,7 +132,7 @@ for width,height,scale in [(960,266,100),(640,260,150),(568,1210,150)]:
             assert editor(app)['layout']==initial
         finally:
             app.close()
-        print(width,height,scale,'emoji panel insert, delete, captured caret drag, and layout return passed')
+        print(width,height,scale,'emoji bottom categories and delete, direct switching, insertion and caret drag passed')
 
 with http.server.ThreadingHTTPServer(('127.0.0.1',0),transport.Server) as server, tempfile.TemporaryDirectory(dir=OUT) as directory:
     transport.port = server.server_port
