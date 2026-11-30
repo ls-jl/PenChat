@@ -34,3 +34,7 @@ unchanged. Previous baseline files and regeneration evidence are retained locall
 under ignored `.work/release-0.3.1/black-approved/`.
 This is a narrow synthetic chat-render regression, not complete 0.3.1 visual,
 physical-screen, IME or device acceptance.
+
+The 0.4.0 development baseline reflects the corrected LVGL blending of the
+premultiplied Markdown raster. The synthetic scene was visually compared at the
+same layout and font settings before updating its pixel checksum.

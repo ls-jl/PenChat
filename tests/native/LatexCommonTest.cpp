@@ -22,6 +22,12 @@ int main(int argc,char **argv){
   assert(latex::expand(R"(\num{1.2})")=="1.2");
   assert(latex::expand(R"(\newcommand{\abs}[1]{#1^2}\abs{x})")=="x^2");
   assert(latex::expand(R"(\div)")==R"(\div)");
+  // A small italic glyph needs a visible core, especially in the plot sidebar.
+  const auto smallGlyph=rich.formula("x",11,0xd5d7de);
+  int strongInk=0;
+  for(size_t i=3;i<smallGlyph.pixels.size();i+=4)
+    if(smallGlyph.pixels[i]>=192)++strongInk;
+  assert(strongInk>=16);
   auto deriv=rich.formula(R"(\dv{f}{x})",21),flat=rich.formula(R"(\dv*{f}{x})",21);assert(deriv.pixels!=flat.pixels&&deriv.height>flat.height);
   for(const auto &test:fixtures.at("cases")){
     std::cerr<<test.at("category").get<std::string>()<<":"<<test.at("id").get<std::string>()<<"\n";
