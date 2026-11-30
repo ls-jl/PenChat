@@ -2,6 +2,7 @@
 #include "generated_image.hpp"
 #include "plot_function.hpp"
 #include "tools.hpp"
+#include <cairo.h>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
@@ -14,8 +15,31 @@ template<class Work> void rejects(Work work) {
   try {work();}catch(const std::exception &){failed=true;}
   check(failed,"invalid input accepted");
 }
+
+void checkPlotLabels(const std::string &fontPath, const PlotRange &range, int xLabelY, int yLabelX) {
+  std::unique_ptr<cairo_surface_t,decltype(&cairo_surface_destroy)> surface(
+      cairo_image_surface_create(CAIRO_FORMAT_RGB24,200,120),cairo_surface_destroy);
+  std::unique_ptr<cairo_t,decltype(&cairo_destroy)> drawing(cairo_create(surface.get()),cairo_destroy);
+  selectPlotFont(drawing.get(),fontPath);
+  cairo_set_font_size(drawing.get(),13);
+  drawPlotAxisLabels(drawing.get(),range,{0,0,200,120},5,5,5,0xffffff,0);
+  cairo_surface_flush(surface.get());
+  const auto *pixels=cairo_image_surface_get_data(surface.get());
+  const int stride=cairo_image_surface_get_stride(surface.get());
+  const auto inkIn=[&](int left,int top,int right,int bottom) {
+    for(int y=top;y<bottom;++y)for(int x=left;x<right;++x)
+      if(pixels[y*stride+x*4]>64)return true;
+    return false;
+  };
+  check(inkIn(137,xLabelY,163,xLabelY+16),"X tick is not next to its axis");
+  check(inkIn(yLabelX,23,yLabelX+25,37),"Y tick is not next to its axis");
 }
-int main() {
+}
+int main(int argc,char **argv) {
+  check(argc==2,"plot test needs a fixture font");
+  checkPlotLabels(argv[1],{-10,10,-10,10},62,72);
+  checkPlotLabels(argv[1],{10,30,10,30},98,3);
+  checkPlotLabels(argv[1],{-30,-10,-30,-10},7,168);
   check(evaluatePlotExpression("y=-x^2+2x+2(1+x)",3)==5,"implicit multiplication or precedence");
   check(evaluatePlotExpression("2^3^2",0)==512,"right associative power");
   check(std::fabs(evaluatePlotExpression("sin(π/2)+ln(e)+log(100)",0)-4)<1e-8,"functions");
@@ -37,7 +61,7 @@ int main() {
   },.002);
   check(segments>24&&segments<=48,"adaptive refinement and bounded segment count");
   const Json graph={{"curves",Json::array({{{"expression","tan(x)"}},{{"expression","sqrt(x)"}},{{"expression","x^2"}}})}};
-  const auto png=renderFunctionPlot(graph,cancel);
+  const auto png=renderFunctionPlot(graph,cancel,argv[1]);
   const auto shape=validateGeneratedImage(png);
   check(shape["width"]==800&&shape["height"]==480,"plot png geometry");
   auto invalid=graph;invalid["x_min"]=30;

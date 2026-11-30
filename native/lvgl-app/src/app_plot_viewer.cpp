@@ -1,7 +1,6 @@
 #include "app.hpp"
 #include "src/misc/cache/instance/lv_image_cache.h"
 #include <cmath>
-#include <cstdio>
 
 namespace penchat {
 namespace {
@@ -9,11 +8,6 @@ uint32_t curveInk(size_t curve) {
   static const uint32_t Dark[]={0x74aeff,0xff879c,0x67d6ad};
   static const uint32_t Light[]={0x215cc2,0xb62b50,0x087858};
   return (theme::mode()==theme::Mode::Light?Light:Dark)[curve];
-}
-std::string tickLabel(double value,double step) {
-  char label[30];
-  std::snprintf(label,sizeof(label),"%.6g",std::fabs(value)<step*1e-6?0.:value);
-  return label;
 }
 void plotColor(cairo_t *drawing,uint32_t rgb,double alpha=1.) {
   cairo_set_source_rgba(drawing,((rgb>>16)&255)/255.,((rgb>>8)&255)/255.,(rgb&255)/255.,alpha);
@@ -217,10 +211,14 @@ void App::paintPlotViewer(lv_event_t *event) {
     };
     cairo_set_line_width(cr,1);
     cairo_set_line_cap(cr,CAIRO_LINE_CAP_BUTT);
+    const auto divisions=[&](int extent,int spacing) {
+      return std::max(2,std::min(10,extent/std::max(1,uiMetrics_.dp(spacing))));
+    };
+    const double xStep=plotTickStep(range.x1-range.x0,std::max(3,divisions(w,73)));
+    const double yStep=plotTickStep(range.y1-range.y0,divisions(h,44));
     for(bool horizontal:{true,false}) {
       const auto low=horizontal?range.x0:range.y0,high=horizontal?range.x1:range.y1;
-      const int divisions=std::max(2,std::min(10,(horizontal?w:h)/std::max(1,uiMetrics_.dp(horizontal?73:44))));
-      const double major=plotTickStep(high-low,divisions),minor=major/2;
+      const double minor=(horizontal?xStep:yStep)/2;
       const auto first=std::ceil(low/minor);
       for(int i=0;i<28;++i) {
         const double index=first+i,tick=index*minor;
@@ -259,44 +257,9 @@ void App::paintPlotViewer(lv_event_t *event) {
       cairo_stroke(cr);
     }
 
-    // Tick labels have fixed edge positions. An axis entering or leaving the
-    // viewport cannot move its numeric labels onto other labels or controls.
-    const double size=uiMetrics_.sp(12),pad=uiMetrics_.dp(6);
-    cairo_set_font_size(cr,size);
-    const auto text=[&](double x,double y,const std::string &value) {
-      plotColor(cr,palette.background,.84);
-      cairo_text_extents_t extents;
-      cairo_text_extents(cr,value.c_str(),&extents);
-      cairo_rectangle(cr,x-1,y-size,extents.x_advance+2,size+2);
-      cairo_fill(cr);
-      plotColor(cr,palette.text);
-      cairo_move_to(cr,x,y);cairo_show_text(cr,value.c_str());
-    };
-    text(pad,pad+size,"y");
-    text(w-pad-size,h-pad,"x");
-    for(bool horizontal:{true,false}) {
-      const auto low=horizontal?range.x0:range.y0,high=horizontal?range.x1:range.y1;
-      const int divisions=std::max(2,std::min(10,(horizontal?w:h)/std::max(1,uiMetrics_.dp(horizontal?73:44))));
-      const double major=plotTickStep(high-low,divisions);
-      const double first=std::ceil(low/major);
-      double rightEdge=pad;
-      for(int i=0;i<16;++i) {
-        const double tick=(first+i)*major;
-        if(tick>high)break;
-        const auto value=tickLabel(tick,major);
-        if(horizontal) {
-          cairo_text_extents_t extents;
-          cairo_text_extents(cr,value.c_str(),&extents);
-          const auto x=std::round(px(tick)-extents.x_advance/2);
-          if(x<rightEdge||x+extents.x_advance>w-pad-2*size)continue;
-          text(x,h-pad,value);
-          rightEdge=x+extents.x_advance+pad;
-        } else {
-          const auto y=std::round(py(tick)+size*.35);
-          if(y>=pad+2*size&&y<=h-pad-size)text(pad,y,value);
-        }
-      }
-    }
+    cairo_set_font_size(cr,uiMetrics_.sp(12));
+    drawPlotAxisLabels(cr,range,{0,0,double(w),double(h)},xStep,yStep,
+                       uiMetrics_.dp(5),palette.text,palette.background);
     cairo_surface_flush(cache.surface.get());
   }
   lv_draw_image_dsc_t descriptor;
