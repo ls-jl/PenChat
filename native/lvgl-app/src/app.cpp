@@ -281,18 +281,21 @@ void App::texture(lv_obj_t *object, std::shared_ptr<ImageFrame> frame,
                   bool premultiplied) {
   if (!frame)
     return;
+  // The software blender reads the pixel format, independently of image flags.
+  const auto format = frame->opaque ? LV_COLOR_FORMAT_XRGB8888 :
+      premultiplied ? LV_COLOR_FORMAT_ARGB8888_PREMULTIPLIED : LV_COLOR_FORMAT_ARGB8888;
   auto existing=textures_.find(object);
   if(existing!=textures_.end() && existing->second->frame==frame &&
-     bool(existing->second->descriptor.header.flags&LV_IMAGE_FLAGS_PREMULTIPLIED)==premultiplied)return;
+     existing->second->descriptor.header.cf==format)return;
   auto t = std::unique_ptr<Texture>(new Texture);
   t->frame = std::move(frame);
   auto &d = t->descriptor;
   d.header.magic = LV_IMAGE_HEADER_MAGIC;
-  d.header.cf = t->frame->opaque?LV_COLOR_FORMAT_XRGB8888:LV_COLOR_FORMAT_ARGB8888;
+  d.header.cf = format;
   d.header.w = t->frame->width;
   d.header.h = t->frame->height;
   d.header.stride = t->frame->width * 4;
-  d.header.flags = premultiplied ? LV_IMAGE_FLAGS_PREMULTIPLIED : 0;
+  d.header.flags = format==LV_COLOR_FORMAT_ARGB8888_PREMULTIPLIED ? LV_IMAGE_FLAGS_PREMULTIPLIED : 0;
   d.data = t->frame->pixels.data();
   d.data_size = t->frame->pixels.size();
   if (textures_.count(object))

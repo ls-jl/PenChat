@@ -13,6 +13,7 @@ def prepare(root, folder):
 
 
 def run(ctx):
+    from settings_ui import interactive_viewport
     read, tap, wait, capture = (ctx[k] for k in ('state','tap','wait','capture'))
     width, height = ctx['W'], ctx['H']
     def click(b): tap((b[0]+b[2])//2, (b[1]+b[3])//2)
@@ -32,7 +33,8 @@ def run(ctx):
             s=read(); b=s['settings']['rows'][key]['bounds']; v=s['page']['viewport']
             if s['page']['scrolling']:
                 time.sleep(.12);continue
-            if b[1]>=v[1] and b[3]<=v[3]:
+            usable=interactive_viewport(s,v)
+            if b[1]>=v[1] and b[3]<=usable[3] and (b[1]+b[3])//2>=usable[1]:
                 time.sleep(.12);settled=read()
                 if not settled['page']['scrolling'] and settled['settings']['rows'][key]['bounds']==b:return b
                 continue

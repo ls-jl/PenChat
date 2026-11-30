@@ -123,7 +123,21 @@ void CairoGraphics::setFont(const tex::Font *f) {
   cairo_set_font_face(c_, cf->f->cairo);
   cairo_set_font_size(c_, cf->size);
 }
-void CairoGraphics::drawChar(wchar_t cp, float x, float y) { drawText(std::wstring(1, cp), x, y); }
+void CairoGraphics::drawChar(wchar_t cp, float x, float y) {
+  const auto text = tex::wide2utf8(std::wstring(1, cp));
+  cairo_save(c_);
+  cairo_new_path(c_);
+  cairo_move_to(c_, x, y);
+  cairo_text_path(c_, text.c_str());
+  // Keep TeX advances and baselines while giving hairline math glyphs an
+  // optical correction that stays small even inside scaled TeX boxes.
+  cairo_identity_matrix(c_);
+  cairo_set_line_width(c_, .6);
+  cairo_set_line_join(c_, CAIRO_LINE_JOIN_ROUND);
+  cairo_fill_preserve(c_);
+  cairo_stroke(c_);
+  cairo_restore(c_);
+}
 void CairoGraphics::drawText(const std::wstring &t, float x, float y) {
   cairo_move_to(c_, x, y);
   cairo_show_text(c_, tex::wide2utf8(t).c_str());

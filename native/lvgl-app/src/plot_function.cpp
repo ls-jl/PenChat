@@ -239,6 +239,75 @@ double plotTickStep(double span, int divisions) {
   return base*(ratio<=1?1:ratio<=2?2:ratio<=5?5:10);
 }
 
+void drawPlotAxisLabels(cairo_t *cr, const PlotRange &range, const PlotBounds &bounds,
+                        double xStep, double yStep, double gap, uint32_t ink, uint32_t background) {
+  const auto px=[&](double x){return bounds.left+(x-range.x0)/(range.x1-range.x0)*(bounds.right-bounds.left);};
+  const auto py=[&](double y){return bounds.bottom-(y-range.y0)/(range.y1-range.y0)*(bounds.bottom-bounds.top);};
+  // When zero is out of view, keep its labels at the nearest frame edge.
+  const double axisX=px(std::max(range.x0,std::min(range.x1,0.)));
+  const double axisY=py(std::max(range.y0,std::min(range.y1,0.)));
+  const bool originVisible=range.x0<=0&&range.x1>=0&&range.y0<=0&&range.y1>=0;
+  const PlotBounds safe{bounds.left+gap,bounds.top+gap,bounds.right-gap,bounds.bottom-gap};
+  const double mask=gap/3;
+  std::vector<PlotBounds> placed;
+  placed.reserve(35);
+  const auto color=[&](uint32_t rgb,double opacity) {
+    cairo_set_source_rgba(cr,((rgb>>16)&255)/255.,((rgb>>8)&255)/255.,(rgb&255)/255.,opacity);
+  };
+  const auto measure=[&](const char *text) {
+    cairo_text_extents_t extents{};
+    cairo_text_extents(cr,text,&extents);
+    return extents;
+  };
+  const auto draw=[&](const char *text,const cairo_text_extents_t &extents,double x,double y) {
+    x=std::round(x);y=std::round(y);
+    const PlotBounds box{x-mask,y-mask,x+extents.width+mask,y+extents.height+mask};
+    if(box.left<safe.left||box.top<safe.top||box.right>safe.right||box.bottom>safe.bottom)return;
+    for(const auto &prior:placed)
+      if(box.left<prior.right&&box.right>prior.left&&box.top<prior.bottom&&box.bottom>prior.top)return;
+    color(background,.84);
+    cairo_rectangle(cr,box.left,box.top,box.right-box.left,box.bottom-box.top);
+    cairo_fill(cr);
+    color(ink,1);
+    cairo_move_to(cr,x-extents.x_bearing,y-extents.y_bearing);
+    cairo_show_text(cr,text);
+    placed.push_back(box);
+  };
+  cairo_font_extents_t font{};
+  cairo_font_extents(cr,&font);
+  const bool below=axisY+gap+font.ascent+mask<=safe.bottom;
+  const auto xRow=[&](double height) {
+    return below?std::max(axisY+gap,safe.top+gap):std::min(axisY-gap,safe.bottom-gap)-height;
+  };
+  const auto yColumn=[&](double width) {
+    const double left=std::min(axisX-gap,safe.right-gap)-width;
+    return left>=safe.left+mask?left:std::max(axisX+gap,safe.left+gap);
+  };
+  if(originVisible) {
+    const auto zero=measure("0");
+    draw("0",zero,yColumn(zero.width),xRow(zero.height));
+  }
+  const auto xName=measure("x"),yName=measure("y");
+  draw("x",xName,safe.right-gap-xName.width,xRow(xName.height));
+  draw("y",yName,yColumn(yName.width),safe.top+gap);
+  for(bool horizontal:{true,false}) {
+    const auto low=horizontal?range.x0:range.y0,high=horizontal?range.x1:range.y1;
+    const auto step=horizontal?xStep:yStep;
+    const auto first=std::ceil(low/step);
+    for(int i=0;i<16;++i) {
+      const auto tick=(first+i)*step;
+      if(tick>high)break;
+      const bool zero=std::fabs(tick)<step*1e-6;
+      if(zero&&originVisible)continue;
+      char label[30];
+      std::snprintf(label,sizeof(label),"%.6g",zero?0.:tick);
+      const auto extents=measure(label);
+      if(horizontal)draw(label,extents,px(tick)-extents.width/2,xRow(extents.height));
+      else draw(label,extents,yColumn(extents.width),py(tick)-extents.height/2);
+    }
+  }
+}
+
 double evaluatePlotExpression(const std::string &expression,double x) {
   return Parser(expression).parse()(x);
 }
@@ -343,23 +412,20 @@ std::string renderFunctionPlot(const Json &args,std::atomic<bool> &cancel,const 
   color(.98,.985,1);cairo_paint(cr);
   selectPlotFont(cr,fontPath);
   cairo_set_font_size(cr,15);cairo_set_line_width(cr,1);
+  const double xStep=plotTickStep(x1-x0,7),yStep=plotTickStep(y1-y0,7);
   for(bool horizontal:{true,false}) {
-    const auto lo=horizontal?x0:y0,hi=horizontal?x1:y1,step=plotTickStep(hi-lo,7);
+    const auto lo=horizontal?x0:y0,hi=horizontal?x1:y1,step=horizontal?xStep:yStep;
     for(int i=0;i<12;++i) {
       const auto tick=(std::ceil(lo/step)+i)*step;
       if(tick>hi)break;
       const auto coordinate=horizontal?px(tick):py(tick);
       color(.85,.87,.91);
       if(horizontal)line(coordinate,T,coordinate,B);else line(L,coordinate,R,coordinate);
-      char label[24];std::snprintf(label,sizeof(label),"%.5g",tick==0?0:tick);
-      color(.18,.23,.32);
-      if(horizontal)caption(coordinate-12,B+20,label);else caption(8,coordinate+5,label);
     }
   }
   color(.3,.36,.44);cairo_rectangle(cr,L,T,R-L,B-T);cairo_stroke(cr);
   if(x0<0&&x1>0)line(px(0),T,px(0),B);
   if(y0<0&&y1>0)line(L,py(0),R,py(0));
-  caption(R-10,B+43,"x");caption(L-18,T-4,"y");
   const double shades[][3]={{.04,.31,.77},{.75,.08,.21},{.03,.47,.27}};
   for(size_t n=0;n<plot.curves.size();++n) {
     cairo_save(cr);cairo_rectangle(cr,L,T,R-L,B-T);cairo_clip(cr);
@@ -376,6 +442,7 @@ std::string renderFunctionPlot(const Json &args,std::atomic<bool> &cancel,const 
     caption(L+28,y,curve.name.empty()?curve.expression:curve.name+"  "+curve.expression);
     cairo_restore(cr);
   }
+  drawPlotAxisLabels(cr,plot.range,{L,T,R,B},xStep,yStep,5,0x2e3b52,0xfafbff);
   if(cancel)throw std::runtime_error("绘图已取消");
   std::string png;
   cairo_surface_flush(surface.get());
