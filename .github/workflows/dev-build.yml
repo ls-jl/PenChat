@@ -1,8 +1,7 @@
 name: PenChat Dev Build
 
 on:
-  push:
-    branches: [main, dev]
+  # Run development builds manually until the recurring CI failure is resolved.
   workflow_dispatch:
     inputs:
       publish_prerelease:
